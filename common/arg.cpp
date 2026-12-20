@@ -4042,7 +4042,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SD_MODEL"));
     add_opt(common_arg(
         {"--sd-server"}, "PATH",
-        "path to the sd-server executable (default: sd-server, sd-server-unsloth or sd-server-leejet next to llama-server)",
+        "path to the sd-server executable (default: sd-server[.exe] next to llama-server)",
         [](common_params & params, const std::string & value) {
             params.sd_server = value;
         }
@@ -4103,10 +4103,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     SD_OPT_STR("LORA_MODEL_DIR", "DIR", "lora model directory", "--lora-model-dir");
     SD_OPT_STR("EMBD_DIR", "DIR", "textual inversion embeddings directory (SD 1.x/2.x/SDXL only)", "--embd-dir");
     SD_OPT_STR("HIRES_UPSCALERS_DIR", "DIR", "highres fix upscaler model directory", "--hires-upscalers-dir");
-    SD_OPT_STR("IP_ADAPTER", "PATH", "path to the IP-Adapter model (unsloth fork)", "--ip-adapter");
-    SD_OPT_STR("MOTION_MODULE", "PATH", "path to the motion module (unsloth fork)", "--motion-module");
-    SD_OPT_STR("PHOTO_MAKER", "PATH", "path to the PhotoMaker model (unsloth fork)", "--photo-maker");
-    SD_OPT_STR("PULID_WEIGHTS", "PATH", "path to the PuLID weights (unsloth fork)", "--pulid-weights");
+    SD_OPT_STR("IP_ADAPTER", "PATH", "path to the IP-Adapter model", "--ip-adapter");
+    SD_OPT_STR("MOTION_MODULE", "PATH", "path to the motion module", "--motion-module");
+    SD_OPT_STR("PHOTO_MAKER", "PATH", "path to the PhotoMaker model", "--photo-maker");
+    SD_OPT_STR("PULID_WEIGHTS", "PATH", "path to the PuLID weights", "--pulid-weights");
     SD_OPT_STR("WEIGHT_TYPE", "TYPE", "weight type (f32, f16, q4_0, q8_0, q4_K, ...); default: the type of the weight file", "--type");
     SD_OPT_STR("TENSOR_TYPE_RULES", "RULES", "weight type per tensor pattern, e.g. \"^text_encoders\\.=q8_0,^model\\.=q4_K\"", "--tensor-type-rules");
     SD_OPT_STR("MODEL_ARGS", "KEY=VALUE,...", "extra model args", "--model-args");
@@ -4114,18 +4114,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     SD_OPT_STR("PARAMS_BACKEND", "SPEC", "parameter backend assignment, e.g. disk, cpu, or diffusion=disk,clip=cpu", "--params-backend");
     SD_OPT_STR("RPC_SERVERS", "HOST:PORT,...", "RPC servers to offload to", "--rpc-servers");
     SD_OPT_STR("MAX_VRAM", "GiB", "per-device VRAM budget in GiB, e.g. 6 or cuda0=6,vulkan0=4", "--max-vram");
-    SD_OPT_STR("MAX_RAM", "GiB", "host memory budget in GiB for managed weight buffers (leejet fork)", "--max-ram");
     SD_OPT_STR("CONDITIONING_CACHE_SIZE", "N", "maximum cached conditioning results", "--conditioning-cache-size");
     SD_OPT_STR("RNG", "RNG", "RNG, one of std_default, cuda, cpu", "--rng");
     SD_OPT_STR("SAMPLER_RNG", "RNG", "sampler RNG, one of std_default, cuda, cpu", "--sampler-rng");
-    SD_OPT_STR("PREDICTION", "TYPE", "prediction type override (eps, v, edm_v, flow, flux_flow, ...)", "--prediction");
+    SD_OPT_STR("PREDICTION", "TYPE", "prediction type override (eps, v, edm_v, sd3_flow, flux_flow, ...)", "--prediction");
     SD_OPT_STR("LORA_APPLY_MODE", "MODE", "auto, merge or forward", "--lora-apply-mode");
     SD_OPT_STR("CONV_DIRECT", "SPEC", "on|off|auto or diffusion/vae/controlnet assignments", "--conv-direct");
-    SD_OPT_STR("ATTN_TYPE", "SPEC", "auto|flash|sage|int8|sol|spark|off or module assignments (leejet fork)", "--attn-type");
     SD_OPT_STR("AUTO_FIT", "on|off", "move components to another GPU when the weights do not fit (default: on)", "--auto-fit");
     SD_OPT_STR("BATCHED_CFG", "on|off", "run both CFG branches in one batched forward when supported (default: on)", "--batched-cfg");
     SD_OPT_STR("SAMPLING_METHOD", "NAME", "default sampling method (euler, euler_a, heun, dpm++2m, lcm, ...)", "--sampling-method");
-    SD_OPT_STR("HIGH_NOISE_SAMPLING_METHOD", "NAME", "sampling method of the high noise model (unsloth fork)", "--high-noise-sampling-method");
+    SD_OPT_STR("HIGH_NOISE_SAMPLING_METHOD", "NAME", "sampling method of the high noise model", "--high-noise-sampling-method");
     SD_OPT_STR("SCHEDULER", "NAME", "default sigma scheduler (discrete, karras, simple, ...)", "--scheduler");
     SD_OPT_STR("SIGMAS", "LIST", "custom sigma values, comma-separated, or a preset name", "--sigmas");
     SD_OPT_STR("STEPS", "N", "default number of sample steps", "--steps");
@@ -4140,7 +4138,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     SD_OPT_STR("STRENGTH", "F", "strength for noising/unnoising", "--strength");
     SD_OPT_STR("WIDTH", "N", "default image width in pixels", "--width");
     SD_OPT_STR("HEIGHT", "N", "default image height in pixels", "--height");
-    SD_OPT_STR("VIDEO_FRAMES", "N", "default number of video frames (unsloth fork)", "--video-frames");
+    SD_OPT_STR("VIDEO_FRAMES", "N", "default number of video frames", "--video-frames");
     SD_OPT_STR("FPS", "N", "default video fps", "--fps");
     SD_OPT_STR("CACHE_MODE", "MODE", "caching method: easycache, ucache, dbcache, taylorseer, cache-dit, spectrum", "--cache-mode");
     SD_OPT_STR("CACHE_OPTION", "KEY=VALUE,...", "named cache params", "--cache-option");
@@ -4158,7 +4156,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     SD_OPT_FLAG("TAESD_PREVIEW_ONLY", "--no-taesd-preview-only", "use taesd only for step previews", "--taesd-preview-only");
     SD_OPT_FLAG("DIFFUSION_FA", "--no-diffusion-fa", "flash attention in the diffusion model only (see also --flash-attn)", "--diffusion-fa");
     SD_OPT_FLAG("SAGE_ATTN", "--no-sage-attn", "SageAttention in the diffusion model", "--sage-attn");
-    SD_OPT_FLAG("EAGER_LOAD", "--no-eager-load", "read params at model-load time (leejet fork)", "--eager-load");
+    SD_OPT_FLAG("EAGER_LOAD", "--no-eager-load", "read params at model-load time", "--eager-load");
     SD_OPT_FLAG("DISABLE_PREFETCH", "--no-disable-prefetch", "disable asynchronous weight prefetch", "--disable-prefetch");
     SD_OPT_FLAG("DISABLE_SEGMENTED_COMPUTE", "--no-disable-segmented-compute", "force monolithic graph execution", "--disable-segmented-compute");
     SD_OPT_FLAG("FORCE_SDXL_VAE_CONV_SCALE", "--no-force-sdxl-vae-conv-scale", "force use of conv scale on sdxl vae", "--force-sdxl-vae-conv-scale");

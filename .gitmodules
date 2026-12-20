@@ -1,6 +1,3 @@
-[submodule "sd-leejet"]
-	path = tools/sd/stable-diffusion.cpp-leejet
-	url = https://github.com/leejet/stable-diffusion.cpp
 [submodule "sd-unsloth"]
-	path = tools/sd/stable-diffusion.cpp-unsloth
+	path = tools/sd/stable-diffusion.cpp
 	url = https://github.com/unslothai/stable-diffusion.cpp

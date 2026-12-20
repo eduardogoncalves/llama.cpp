@@ -1,6 +1,6 @@
-# Builds stable-diffusion.cpp variants as separate `sd-server` executables that
-# llama-server spawns on demand (image / video generation). They are built with
-# ExternalProject because each variant ships its own patched ggml, which cannot
+# Builds the unslothai stable-diffusion.cpp fork as a separate `sd-server`
+# executable that llama-server spawns on demand (image / video generation). It is
+# built with ExternalProject because it ships its own patched ggml, which cannot
 # be linked into llama.cpp (duplicate ggml symbols).
 
 include(ExternalProject)
@@ -35,7 +35,7 @@ if (_sd_backend STREQUAL "HIPBLAS" AND AMDGPU_TARGETS)
 endif()
 
 # stable-diffusion.cpp translation units are memory hungry; keep the nested
-# builds modest (and serial between variants) to avoid OOM on small machines.
+# build modest to avoid OOM on small machines.
 set(LLAMA_SD_JOBS 2 CACHE STRING "llama: parallel jobs for each nested stable-diffusion.cpp build")
 
 # ---- output location -------------------------------------------------------
@@ -78,89 +78,49 @@ endif()
 get_property(_sd_multi GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 set(_sd_exe_suffix "${CMAKE_EXECUTABLE_SUFFIX}")
 
-function(llama_sd_add_variant variant)
-    set(src "${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-${variant}")
-    if (NOT EXISTS "${src}/CMakeLists.txt")
-        message(FATAL_ERROR "LLAMA_SD_${variant}: submodule missing. Run: git submodule update --init --recursive tools/sd/stable-diffusion.cpp-${variant}")
-    endif()
-    set(bin "${CMAKE_CURRENT_BINARY_DIR}/${variant}")
-    set(target "sd-server-${variant}")
-
-    set(config_args "")
-    if (_sd_multi)
-        set(build_cfg "$<CONFIG>")
-        set(exe_dir "${bin}/bin/$<CONFIG>")
-    else()
-        set(build_cfg "${CMAKE_BUILD_TYPE}")
-        set(exe_dir "${bin}/bin")
-    endif()
-
-    ExternalProject_Add(${target}
-        SOURCE_DIR       "${src}"
-        BINARY_DIR       "${bin}"
-        CMAKE_GENERATOR  "${CMAKE_GENERATOR}"
-        CMAKE_GENERATOR_PLATFORM "${CMAKE_GENERATOR_PLATFORM}"
-        CMAKE_GENERATOR_TOOLSET  "${CMAKE_GENERATOR_TOOLSET}"
-        CMAKE_ARGS       ${_sd_common_args} ${_sd_backend_args}
-        BUILD_COMMAND    ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${build_cfg} --target sd-server --parallel ${LLAMA_SD_JOBS}
-        INSTALL_COMMAND  ""
-        BUILD_ALWAYS     OFF
-        USES_TERMINAL_CONFIGURE ON
-        USES_TERMINAL_BUILD     ON
-        BUILD_BYPRODUCTS "${exe_dir}/sd-server${_sd_exe_suffix}"
-    )
-
-    # copy the executable (+ any DLLs next to it) into llama.cpp's bin dir
-    ExternalProject_Add_Step(${target} deploy
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${_sd_out_dir}"
-        COMMAND ${CMAKE_COMMAND} -E copy "${exe_dir}/sd-server${_sd_exe_suffix}" "${_sd_out_dir}/sd-server-${variant}${_sd_exe_suffix}"
-        COMMAND ${CMAKE_COMMAND}
-                -DSRC_DIR=${exe_dir} -DDST_DIR=${_sd_out_dir}
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/copy_dlls.cmake"
-        DEPENDEES build
-        ALWAYS ON
-        COMMENT "Deploying sd-server-${variant}"
-    )
-endfunction()
-
-set(_sd_variants "")
-if (LLAMA_SD_UNSLOTH)
-    llama_sd_add_variant(unsloth)
-    list(APPEND _sd_variants unsloth)
+set(_sd_src "${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp")
+if (NOT EXISTS "${_sd_src}/CMakeLists.txt")
+    message(FATAL_ERROR "LLAMA_SD: submodule missing. Run: git submodule update --init --recursive tools/sd/stable-diffusion.cpp")
 endif()
-if (LLAMA_SD_LEEJET)
-    llama_sd_add_variant(leejet)
-    list(APPEND _sd_variants leejet)
-endif()
+set(_sd_bin "${CMAKE_CURRENT_BINARY_DIR}/sd")
 
-# plain `sd-server`: unsloth if enabled (preferred), otherwise leejet
-if (LLAMA_SD_UNSLOTH)
-    set(_sd_default unsloth)
+if (_sd_multi)
+    set(_sd_build_cfg "$<CONFIG>")
+    set(_sd_exe_dir "${_sd_bin}/bin/$<CONFIG>")
 else()
-    set(_sd_default leejet)
-endif()
-add_custom_target(sd-server-default ALL
-    COMMAND ${CMAKE_COMMAND} -E copy
-        "${_sd_out_dir}/sd-server-${_sd_default}${_sd_exe_suffix}"
-        "${_sd_out_dir}/sd-server${_sd_exe_suffix}"
-    DEPENDS sd-server-${_sd_default}
-    COMMENT "sd-server -> ${_sd_default} variant"
-)
-foreach(v IN LISTS _sd_variants)
-    add_dependencies(sd-server-default sd-server-${v})
-endforeach()
-if (LLAMA_SD_UNSLOTH AND LLAMA_SD_LEEJET)
-    add_dependencies(sd-server-leejet sd-server-unsloth)  # serialize the two nested builds
+    set(_sd_build_cfg "${CMAKE_BUILD_TYPE}")
+    set(_sd_exe_dir "${_sd_bin}/bin")
 endif()
 
-if (NOT LLAMA_SD_UNSLOTH AND NOT LLAMA_SD_LEEJET)
-    message(FATAL_ERROR "tools/sd included but no variant enabled")
-endif()
-message(STATUS "stable-diffusion.cpp variants: ${_sd_variants} (backend ${_sd_backend}, default sd-server = ${_sd_default})")
+ExternalProject_Add(sd-server
+    SOURCE_DIR       "${_sd_src}"
+    BINARY_DIR       "${_sd_bin}"
+    CMAKE_GENERATOR  "${CMAKE_GENERATOR}"
+    CMAKE_GENERATOR_PLATFORM "${CMAKE_GENERATOR_PLATFORM}"
+    CMAKE_GENERATOR_TOOLSET  "${CMAKE_GENERATOR_TOOLSET}"
+    CMAKE_ARGS       ${_sd_common_args} ${_sd_backend_args}
+    BUILD_COMMAND    ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${_sd_build_cfg} --target sd-server --parallel ${LLAMA_SD_JOBS}
+    INSTALL_COMMAND  ""
+    BUILD_ALWAYS     OFF
+    USES_TERMINAL_CONFIGURE ON
+    USES_TERMINAL_BUILD     ON
+    BUILD_BYPRODUCTS "${_sd_exe_dir}/sd-server${_sd_exe_suffix}"
+)
+
+# copy the executable (+ any DLLs next to it) into llama.cpp's bin dir
+ExternalProject_Add_Step(sd-server deploy
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_sd_out_dir}"
+    COMMAND ${CMAKE_COMMAND} -E copy "${_sd_exe_dir}/sd-server${_sd_exe_suffix}" "${_sd_out_dir}/sd-server${_sd_exe_suffix}"
+    COMMAND ${CMAKE_COMMAND}
+            -DSRC_DIR=${_sd_exe_dir} -DDST_DIR=${_sd_out_dir}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/copy_dlls.cmake"
+    DEPENDEES build
+    ALWAYS ON
+    COMMENT "Deploying sd-server"
+)
+
+message(STATUS "stable-diffusion.cpp: unslothai fork (backend ${_sd_backend})")
 
 if (LLAMA_TOOLS_INSTALL)
-    foreach(v IN LISTS _sd_variants)
-        install(PROGRAMS "${_sd_out_dir}/sd-server-${v}${_sd_exe_suffix}" TYPE BIN OPTIONAL)
-    endforeach()
     install(PROGRAMS "${_sd_out_dir}/sd-server${_sd_exe_suffix}" TYPE BIN OPTIONAL)
 endif()

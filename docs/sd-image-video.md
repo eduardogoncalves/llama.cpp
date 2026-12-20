@@ -2,19 +2,12 @@
 
 `llama-server` router mode (`--models-preset`) can serve text, TTS, image and
 video models from a single OpenAI-compatible endpoint. Image and video models
-are executed by [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
+are executed by [stable-diffusion.cpp](https://github.com/unslothai/stable-diffusion.cpp)
 `sd-server`, which `llama-server` spawns on demand as a child process (it cannot
 be linked in, because stable-diffusion.cpp ships its own patched ggml).
 
-Two variants are supported as git submodules under `tools/sd/`:
-
-| Variant | Submodule | Executable |
-| ------- | --------- | ---------- |
-| leejet  | `tools/sd/stable-diffusion.cpp-leejet`  (https://github.com/leejet/stable-diffusion.cpp)    | `sd-server-leejet`  |
-| unsloth | `tools/sd/stable-diffusion.cpp-unsloth` (https://github.com/unslothai/stable-diffusion.cpp) | `sd-server-unsloth` |
-
-`sd-server` is a copy of the unsloth build when it is enabled (preferred: VRAM
-budgeting, runtime model load/unload, `/sdcpp/v1/jobs/{id}/media`), otherwise of leejet.
+The [unslothai fork](https://github.com/unslothai/stable-diffusion.cpp) is the supported one. It is a git
+submodule at `tools/sd/stable-diffusion.cpp` and builds the `sd-server` executable.
 
 ## Building
 
@@ -30,81 +23,53 @@ CMake options:
 
 | Option | Default | Meaning |
 | ------ | ------- | ------- |
-| `LLAMA_SD_UNSLOTH` | OFF | build `sd-server-unsloth` |
-| `LLAMA_SD_LEEJET`  | OFF | build `sd-server-leejet` |
+| `LLAMA_SD`         | OFF | build `sd-server` |
 | `LLAMA_SD_BACKEND` | inferred | `CPU`, `CUDA`, `VULKAN`, `HIPBLAS` or `METAL`; inferred from `GGML_CUDA` / `GGML_HIP` / `GGML_VULKAN` / `GGML_METAL` |
-| `LLAMA_SD_JOBS`    | 2 | parallel compile jobs of each nested build (stable-diffusion.cpp needs several GB of RAM per job) |
+| `LLAMA_SD_JOBS`    | 2 | parallel compile jobs of the nested build (stable-diffusion.cpp needs several GB of RAM per job) |
 
-The nested builds are separate CMake projects (own ggml, static link, no pnpm / web UI needed).
-The executables are copied into llama.cpp's `bin` directory.
+The nested build is a separate CMake project (own ggml, static link, no pnpm / web UI needed).
+`sd-server[.exe]` (and any DLLs) are copied into llama.cpp's `bin` directory.
 
 Windows, MSVC + CUDA:
 
 ```bat
 git submodule update --init --recursive tools/sd
-cmake -B build -DGGML_CUDA=ON -DLLAMA_SD_UNSLOTH=ON -DLLAMA_SD_LEEJET=ON
+cmake -B build -DGGML_CUDA=ON -DLLAMA_SD=ON
 cmake --build build --config Release -j
-:: -> build\bin\Release\llama-server.exe, sd-server.exe, sd-server-unsloth.exe, sd-server-leejet.exe
+:: -> build\bin\Release\llama-server.exe, sd-server.exe
 ```
 
 Vulkan:
 
 ```bat
-cmake -B build -DGGML_VULKAN=ON -DLLAMA_SD_UNSLOTH=ON
+cmake -B build -DGGML_VULKAN=ON -DLLAMA_SD=ON
 cmake --build build --config Release -j
 ```
 
-Linux CPU: `cmake -B build -DLLAMA_SD_UNSLOTH=ON && cmake --build build -j`.
+Linux CPU: `cmake -B build -DLLAMA_SD=ON && cmake --build build -j`.
 
-Alternatively, skip the build and drop a prebuilt `sd-server.exe` (from the
-stable-diffusion.cpp releases) next to `llama-server.exe`; `llama-server` looks
-for `sd-server-unsloth` and `sd-server-leejet` (else a plain `sd-server`) next to its own
-executable, or uses the path given by the `sd-server` preset key.
+Alternatively, skip the build and drop a prebuilt unsloth `sd-server.exe` (from the
+[releases](https://github.com/unslothai/stable-diffusion.cpp/releases)) next to `llama-server.exe`;
+`llama-server` looks for `sd-server[.exe]` next to its own executable, or uses the path given by the
+`sd-server` preset key / `--sd-server`.
 
-## Which fork serves a model
+## Supported model families
 
-With both `sd-server-unsloth` and `sd-server-leejet` next to `llama-server`, nothing has to be chosen: every model
-family that either fork supports works through the same endpoint. For each model the bridge
+Everything the unsloth fork detects and loads (see its `docs/` and `README.md` for the companion files each
+family needs):
 
-1. orders the forks by the family it guesses offline (GGUF `general.architecture` and the file names of `model`,
-   `diffusion-model`, `high-noise-diffusion-model`, `llm`): the fork that supports the family first; unsloth first
-   for the families both support (more options, runtime unload, raw video download); leejet first for Nucleus-Image, SeedVR2,
-   RelayVSR, Kandinsky ImageSR and Ideogram 4.6;
-2. runs `--help` of the fork once and drops the generated options (the preset keys) it does not list, logging
-   `option --max-ram not supported by sd-server-unsloth, ignored`. The tokens of `sd-args` are never touched;
-3. starts it; when it exits before it is ready (unknown model family, missing file, ...), logs the reason and tries the
-   next fork. Only when all fail does the model fail to load (the log lists the reason of each fork);
-4. remembers the fork that worked: waking up after `--sleep-idle-seconds` starts it directly.
+- SD 1.x / 2.x (+inpaint, pix2pix, tiny, SDXS), SDXL (+inpaint, Vega, SSD-1B), SVD, AnimateDiff
+- SD3 / SD3.5, FLUX.1 (dev, schnell, fill, controls, Kontext), Flex.2, Chroma, Chroma Radiance
+- FLUX.2 (dev, klein), FLUX.3 (klein)
+- Qwen-Image, Qwen-Image-Edit, Qwen-Image-Layered, Qwen-Image 2.1
+- Z-Image, Ovis-Image, Anima, HiDream-O1, PixArt, and the other image families of the fork (Ideogram 4, MiniMax-H3-Image, P-H3-Image, ...)
+- Video: Wan 2.1 / 2.2 (T2V, I2V, TI2V, S2V, VACE), LingBot-Video, LTX-2.3 / 2.5, HunyuanVideo 1.5, MiniMax-H3, Cosmos3
+- ESRGAN / MoSR upscalers
+- Extras: IP-Adapter, PhotoMaker, PuLID, ADetailer (`--ad-*`), VRAM budgeting (`--max-vram`),
+  runtime `/sdcpp/v1/models/load|unload`
 
-`/v1/models` reports the fork in use in `meta.sd_backend` (`unsloth` or `leejet`). An explicit `sd-server` key
-forces that one executable: no fallback, no option filtering. With only one fork installed, that one is used (and
-its options are filtered the same way).
-
-Families (from `SDVersion` / model definitions of the two checkouts; "yes" means the model is detected and loaded):
-
-| Family | leejet | unsloth |
-| ------ | ------ | ------- |
-| SD 1.x / 2.x (+inpaint, pix2pix, tiny, SDXS), SDXL (+inpaint, Vega, SSD-1B), SVD | yes | yes |
-| SD3 / SD3.5, FLUX.1 (dev/schnell/fill/controls/Kontext), Flex.2, Chroma, Chroma Radiance | yes | yes |
-| FLUX.2 (dev, klein), FLUX.3 (klein) | yes | yes |
-| Qwen-Image, Qwen-Image-Edit, Qwen-Image-Layered, Qwen-Image 2.1 | yes | yes |
-| Z-Image, Z-Image L2P, Ovis-Image, Anima, HiDream-O1, PixArt | yes | yes |
-| Boogu, ERNIE-Image, Lens, MiniT2I, LongCat, PiD, Ideogram 4, SeFi, Krea2, Mage-Flow, SenseNova-U1.5, LLaDA-Image, Ming, MOSS-Image, FIBO2, Iris | yes | yes |
-| MiniMax-H3 (video), MiniMax-H3-Image, P-H3-Image | yes | yes |
-| Wan 2.1 / 2.2 (T2V, I2V, TI2V, S2V, VACE), LingBot-Video | yes | yes |
-| LTX-2.3 / LTX-2.5 (LTXAV), HunyuanVideo 1.5 | yes | yes |
-| ESRGAN / MoSR upscalers | yes | yes |
-| Cosmos3 (Nano-Sim-Transfer) | no | yes |
-| Ideogram 4.6 dev, Nucleus-Image, Kandinsky ImageSR 2.0 | yes | no |
-| SeedVR2, RelayVSR (video super-resolution) | yes | no |
-
-The snapshot compared leejet `da36a8e` with unsloth `1cffa3d`; both move fast, re-check `src/model.h` of a fork
-when it matters. Besides the families, the command lines differ: only unsloth lists `--ip-adapter`, `--photo-maker`,
-`--pulid-*`, `--motion-module`, `--ad-*` (ADetailer), `--slg-scale` / `--skip-layer*`, `--high-noise-*` sampling
-options, and has `/sdcpp/v1/models/load|unload` and `/sdcpp/v1/jobs/{id}/media`; only leejet lists `--max-ram`,
-`--attn-type`, `--linear-type`, `--api-key`, `--cors-origins`, `--weight-residency-ttl`, DGL scripts. The bridge uses only the endpoints both have (`/sdcpp/v1/capabilities`, `/v1/images/*`,
-`/sdcpp/v1/vid_gen`, `jobs/{id}`, `jobs/{id}/cancel`); the raw `jobs/{id}/media` download is used when present, else the
-base64 of the job.
+The bridge uses `/sdcpp/v1/capabilities`, `/v1/images/*`, `/sdcpp/v1/vid_gen`, `jobs/{id}` and `jobs/{id}/cancel`;
+the raw `jobs/{id}/media` download is used when present, else the base64 of the job.
 
 ## sd-server command line (verified)
 
@@ -123,10 +88,10 @@ base64 of the job.
 | VAE tiling | `--vae-tiling` |
 | other | `--model-dir <dir>`, `--max-pending-jobs <n>`, `--serve-html-path` |
 
-Both variants load the model given on the command line **before** the HTTP
+sd-server loads the model given on the command line **before** the HTTP
 socket is opened (blocking), so "port accepts connections" (`GET /` returns 200)
 means the model is loaded and ready. `GET /v1/models` and `GET /sdcpp/v1/models/status`
-report the loaded model. The unsloth variant also supports `POST /sdcpp/v1/models/load|unload`.
+report the loaded model.It also supports `POST /sdcpp/v1/models/load|unload`.
 sd-server natively exposes `/v1/images/generations`, `/v1/images/edits`,
 `/sdapi/v1/*` (A1111-style) and `/sdcpp/v1/{img_gen,vid_gen,jobs/{id},jobs/{id}/cancel}`.
 The OpenAI-style `/v1/videos` API is provided by llama-server on top of `/sdcpp/v1/vid_gen`.
@@ -203,7 +168,7 @@ model = D:\models\tts.gguf
 | `vae`, `taesd` (`tae`), `vae-format`, `audio-vae`, `audio-encoder` | same | |
 | `clip_l`, `clip_g`, `clip_vision`, `t5xxl`, `llm`, `llm_vision`, `tokenizer`, `embeddings-connectors` | same | the dash spelling (`clip-l`) is accepted too |
 | `control-net`, `upscale-model`, `lora-model-dir`, `embd-dir`, `hires-upscalers-dir` | same | |
-| `ip-adapter`, `motion-module`, `photo-maker`, `pulid-weights`, `video-frames`, `high-noise-sampling-method`, `max-ram`, `attn-type` | same | exist in only one of the two forks: dropped (with a warning) for the fork that does not list them |
+| `ip-adapter`, `motion-module`, `photo-maker`, `pulid-weights`, `video-frames`, `high-noise-sampling-method` | same | |
 | `type` (weight type, env `LLAMA_ARG_SD_WEIGHT_TYPE`), `tensor-type-rules`, `model-args`, `backend`, `params-backend`, `rpc-servers`, `max-vram`, `conv-direct`, `auto-fit`, `batched-cfg`, `rng`, `sampler-rng`, `prediction`, `lora-apply-mode`, `conditioning-cache-size` | same | runtime |
 | `offload-to-cpu`, `clip-on-cpu`, `vae-on-cpu`, `control-net-cpu`, `vae-tiling`, `temporal-tiling`, `taesd-preview-only`, `diffusion-fa`, `sage-attn`, `eager-load`, `disable-prefetch`, `disable-segmented-compute`, `force-sdxl-vae-conv-scale`, `circular`, `circularx`, `circulary`, `hires`, `disable-image-metadata` | same, bare flag | booleans |
 | `sampling-method`, `high-noise-sampling-method`, `scheduler`, `sigmas`, `steps`, `high-noise-steps`, `clip-skip`, `cfg-scale`, `img-cfg-scale`, `guidance`, `eta`, `flow-shift`, `moe-boundary`, `strength`, `width`, `height`, `video-frames`, `fps`, `cache-mode`, `cache-option`, `extra-sample-args`, `extra-tiling-args`, `vae-tile-size`, `vae-relative-tile-size`, `vae-tile-overlap` | same | defaults of generation requests |
@@ -216,7 +181,7 @@ Optional advanced keys:
 
 - `sd-args`: any other sd-server flags, as one string (double quotes group values with spaces). Appended last.
 - `sd-type`: `image` or `video`, overrides the detection of what the model generates.
-- `sd-server`: path of the sd-server executable; forces it (see "Which fork serves a model"). Default: `sd-server-unsloth` / `sd-server-leejet` next to llama-server, chosen per model.
+- `sd-server`: path of the sd-server executable; default: `sd-server[.exe]` next to llama-server.
 - `sd-model`: legacy, same as `model` but always passed as `-m`.
 
 ### How a section is recognised as a diffusion model
@@ -232,7 +197,7 @@ from `high-noise-diffusion-model`, `video-frames`, the GGUF architecture and the
 cosmos, mochi, ...).
 
 Check the required companion files for each model family in the
-[stable-diffusion.cpp docs](https://github.com/leejet/stable-diffusion.cpp/tree/master/docs).
+[stable-diffusion.cpp docs](https://github.com/unslothai/stable-diffusion.cpp/tree/main/docs).
 
 Start the server (one model resident at a time; unload after 5 minutes idle):
 
@@ -288,4 +253,4 @@ curl "http://localhost:8080/v1/audio/voices?model=kokoro"
 * Video jobs are kept in memory by `sd-server`; they are lost when the child
   process is unloaded/evicted or `llama-server` exits.
 * Image/video generation requires that an `sd-server` executable is available
-  (built with `LLAMA_SD_*` or placed next to `llama-server`).
+  (built with `LLAMA_SD=ON` or placed next to `llama-server`).
