@@ -300,7 +300,7 @@ jobs:
           path: llama-bin-win-cpu-x64.zip
           retention-days: 7
 
-  # sd-server.exe (unslothai/stable-diffusion.cpp, CUDA), built through the patch's tools/sd CMake (LLAMA_SD)
+  # sd-server.exe (unslothai/stable-diffusion.cpp submodule of the patch, CUDA)
   windows-sd:
     needs: [prepare]
     if: ${{ needs.prepare.outputs.build == 'true' }}
@@ -327,25 +327,33 @@ jobs:
       - name: Install Ninja
         run: choco install ninja
 
+      # Built directly (same options as the patch's tools/sd CMake) so that the release binary is portable:
+      # GGML_NATIVE=OFF (no -march=native of the runner's CPU) and an explicit list of GPU archs
+      # (unsloth's cuda13 portable set; "native" finds no GPU on the runner).
       - name: Build sd-server
         shell: cmd
-        working-directory: src
+        working-directory: src/tools/sd/stable-diffusion.cpp
+        env:
+          SD_CUDA_ARCHS: '75-real;80-real;86-real;89-real;90-real;100;120-real'
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DSD_CUDA=ON ^
             -DGGML_NATIVE=OFF ^
-            -DLLAMA_BUILD_BORINGSSL=ON ^
-            -DLLAMA_SD=ON ^
-            -DLLAMA_SD_BACKEND=CUDA ^
-            -DLLAMA_SD_JOBS=%NUMBER_OF_PROCESSORS%
-          cmake --build build --target sd-server
+            "-DCMAKE_CUDA_ARCHITECTURES=%SD_CUDA_ARCHS%" ^
+            -DSD_BUILD_EXAMPLES=ON ^
+            -DSD_BUILD_SHARED_LIBS=OFF ^
+            -DSD_SERVER_BUILD_FRONTEND=OFF ^
+            -DSD_WEBP=ON ^
+            -DSD_WEBM=ON
+          cmake --build build --target sd-server -j %NUMBER_OF_PROCESSORS%
 
       - name: Pack
         shell: bash
         run: |
           mkdir out
-          cp src/build/bin/sd-server.exe out/
-          cp src/build/bin/*.dll out/ 2>/dev/null || true
+          cp src/tools/sd/stable-diffusion.cpp/build/bin/sd-server.exe out/
+          cp src/tools/sd/stable-diffusion.cpp/build/bin/*.dll out/ 2>/dev/null || true
           # licenses of what sd-server.exe statically links
           sd=src/tools/sd/stable-diffusion.cpp
           mkdir -p out/licenses

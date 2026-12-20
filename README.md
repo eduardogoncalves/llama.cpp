@@ -16,7 +16,7 @@ This fork keeps three kinds of branches:
 2. **prepare**: takes the commits of `sd-image-video` that are not in upstream and rebases them onto the latest official upstream release (`b<N>`, at most a few hours behind `master`). If they no longer apply, the run stops and the summary lists the conflicting files: rebase `sd-image-video` by hand and run again.
 3. **build** (in parallel, Windows runners):
    - `windows-cpu`: llama-server and tools with all CPU backends (upstream `windows-cpu` recipe, LLVM) and the web UI built from source.
-   - `windows-sd`: `sd-server.exe` (unslothai/stable-diffusion.cpp) with CUDA, through the patch's `tools/sd` CMake (`LLAMA_SD=ON`).
+   - `windows-sd`: `sd-server.exe` (unslothai/stable-diffusion.cpp) with CUDA, built directly from the patch's submodule with the same options as its `tools/sd` CMake, plus `GGML_NATIVE=OFF` and an explicit list of GPU architectures (sm75 to sm120) so the binary runs on any machine.
 4. **release**: adds `ggml-cuda.dll` and the CUDA 13.5 runtime DLLs from the official `b<N>` release (the patch does not touch ggml, so they are not rebuilt) and publishes a release with the same version and tag as the ggml-org release (`b<N>`, on the same upstream commit) with
    - `llama-<tag>-bin-win-cuda-13.5-x64.zip`: Windows x64 (CUDA 13)
    - `cudart-llama-bin-win-cuda-13.5-x64.zip`: CUDA 13.5 DLLs
