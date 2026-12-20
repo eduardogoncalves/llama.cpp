@@ -300,12 +300,18 @@ jobs:
           path: llama-bin-win-cpu-x64.zip
           retention-days: 7
 
-  # sd-server.exe (unslothai/stable-diffusion.cpp submodule of the patch, CUDA)
+  # sd-server.exe (unslothai/stable-diffusion.cpp submodule of the patch, CUDA).
+  # It only changes when the submodule commit (or the build options below) change, so the packed
+  # result is cached under that key and the CUDA build is skipped on a cache hit.
   windows-sd:
     needs: [prepare]
     if: ${{ needs.prepare.outputs.build == 'true' }}
     runs-on: windows-2022
     timeout-minutes: 360
+    env:
+      # RTX 5060 Ti (Blackwell, compute capability 12.0) only: one arch keeps the build short
+      SD_CUDA_ARCHS: '120-real'
+      SD_BUILD_ID: 'v1' # bump to force a rebuild when the build options below change
     steps:
       - uses: actions/checkout@v6
         with:
@@ -316,25 +322,48 @@ jobs:
       - uses: ./ci/.github/actions/patched-source
         with:
           upstream_sha: ${{ needs.prepare.outputs.upstream_sha }}
-          submodules: tools/sd/stable-diffusion.cpp
+
+      - name: Submodule commit
+        id: sd
+        shell: bash
+        run: |
+          sha=$(git -C src ls-tree HEAD tools/sd/stable-diffusion.cpp | awk '{print $3}')
+          echo "stable-diffusion.cpp submodule: $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Restore sd-server from cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: out
+          key: sd-server-win-cuda${{ env.CUDA_VERSION }}-${{ env.SD_CUDA_ARCHS }}-${{ env.SD_BUILD_ID }}-${{ steps.sd.outputs.sha }}
+
+      - name: Init submodule
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          cd src
+          git submodule sync
+          git submodule update --init --recursive -- tools/sd/stable-diffusion.cpp
 
       - name: Install CUDA Toolkit
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
         uses: ./src/.github/actions/windows-setup-cuda
         with:
           cuda_version: ${{ env.CUDA_VERSION }}
           cuda_arch: x64
 
       - name: Install Ninja
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
         run: choco install ninja
 
-      # Built directly (same options as the patch's tools/sd CMake) so that the release binary is portable:
-      # GGML_NATIVE=OFF (no -march=native of the runner's CPU) and an explicit list of GPU archs
-      # (unsloth's cuda13 portable set; "native" finds no GPU on the runner).
+      # Built directly from the submodule with the same options as the patch's tools/sd CMake,
+      # plus GGML_NATIVE=OFF (no -march=native of the runner's CPU) and an explicit GPU arch
+      # ("native" finds no GPU on the runner).
       - name: Build sd-server
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
         shell: cmd
         working-directory: src/tools/sd/stable-diffusion.cpp
-        env:
-          SD_CUDA_ARCHS: '75-real;80-real;86-real;89-real;90-real;100;120-real'
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
@@ -348,20 +377,24 @@ jobs:
             -DSD_WEBM=ON
           cmake --build build --target sd-server -j %NUMBER_OF_PROCESSORS%
 
-      - name: Pack
+      - name: Collect sd-server and licenses
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
-          mkdir out
-          cp src/tools/sd/stable-diffusion.cpp/build/bin/sd-server.exe out/
-          cp src/tools/sd/stable-diffusion.cpp/build/bin/*.dll out/ 2>/dev/null || true
-          # licenses of what sd-server.exe statically links
           sd=src/tools/sd/stable-diffusion.cpp
           mkdir -p out/licenses
+          cp "$sd/build/bin/sd-server.exe" out/
+          cp "$sd"/build/bin/*.dll out/ 2>/dev/null || true
+          # licenses of what sd-server.exe statically links
           cp "$sd/LICENSE"                          out/licenses/LICENSE-stable-diffusion.cpp
           cp "$sd/ggml/LICENSE"                     out/licenses/LICENSE-stable-diffusion.cpp-ggml
           cp "$sd/thirdparty/libwebp/COPYING"       out/licenses/LICENSE-libwebp
           cp "$sd/thirdparty/libwebm/LICENSE.TXT"   out/licenses/LICENSE-libwebm
-          ls -la out
+
+      - name: Pack
+        shell: bash
+        run: |
+          ls -laR out
           (cd out && 7z a -snl ../sd-server-win-cuda-x64.zip .)
 
       - uses: actions/upload-artifact@v7
