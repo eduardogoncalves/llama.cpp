@@ -53,12 +53,39 @@ jobs:
       - name: Fast-forward master to upstream
         env:
           GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          OWN_WORKFLOW: .github/workflows/windows-cuda-release.yml
         run: |
           if [ -z "$GH_TOKEN" ]; then
             echo "::warning::secret SYNC_TOKEN is not set: master was not synced (see README on the ci branch)"
             exit 0
           fi
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=master
+          R="$GITHUB_REPOSITORY"
+
+          # upstream's own workflows (CI, Release, self-hosted runners...) must not run in this fork:
+          # disable every workflow except this one, before and after the sync (the sync can add new ones)
+          disable_upstream_workflows() {
+            gh api "repos/$R/actions/workflows?per_page=100" \
+              --jq ".workflows[] | select(.state == \"active\" and .path != \"$OWN_WORKFLOW\") | \"\\(.id) \\(.path)\"" |
+            while read -r id path; do
+              echo "disabling $path"
+              gh api -X PUT "repos/$R/actions/workflows/$id/disable" || true
+            done
+          }
+
+          disable_upstream_workflows
+          gh api -X POST "repos/$R/merge-upstream" -f branch=master
+          disable_upstream_workflows
+
+          # cancel runs that the master push may have started before they were disabled
+          sleep 20
+          for status in queued in_progress waiting; do
+            gh api "repos/$R/actions/runs?branch=master&event=push&status=$status&per_page=100" \
+              --jq '.workflow_runs[].id' |
+            while read -r run; do
+              echo "cancelling run $run"
+              gh api -X POST "repos/$R/actions/runs/$run/cancel" || true
+            done
+          done
 
   prepare:
     runs-on: ubuntu-latest

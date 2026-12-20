@@ -30,5 +30,5 @@ The release tag points at the `ci` commit that built it; the release notes name 
 ## One-time setup
 
 1. **Enable Actions** on the fork: Actions tab, "I understand my workflows, go ahead and enable them".
-2. **`SYNC_TOKEN` secret** (to keep `master` synced): create a [fine-grained token](https://github.com/settings/personal-access-tokens/new) for this repository only, with *Contents: Read and write* and *Workflows: Read and write*, and save it under Settings > Secrets and variables > Actions as `SYNC_TOKEN`. The built-in `GITHUB_TOKEN` cannot push upstream commits that change `.github/workflows`, so it cannot sync `master`.
+2. **`SYNC_TOKEN` secret** (to keep `master` synced): create a [fine-grained token](https://github.com/settings/personal-access-tokens/new) for this repository only, with *Actions*, *Contents* and *Workflows* set to *Read and write*, and save it under Settings > Secrets and variables > Actions as `SYNC_TOKEN`. The built-in `GITHUB_TOKEN` cannot push upstream commits that change `.github/workflows`, so it cannot sync `master`. The sync also uses it to disable the upstream workflows (CI, Release, self-hosted runners) in this fork, so a `master` push does not start them.
 3. Settings > General > Default branch: `ci`.
