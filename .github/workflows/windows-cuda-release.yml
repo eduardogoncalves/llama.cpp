@@ -117,12 +117,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          REL=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)
-          echo "latest upstream release: $REL"
-          assets=$(gh api "repos/${UPSTREAM_REPO}/releases/tags/$REL" --jq '.assets[].name')
-          for a in "llama-${REL}-bin-win-cuda-${CUDA_VERSION}-x64.zip" "cudart-llama-bin-win-cuda-${CUDA_VERSION}-x64.zip"; do
-            echo "$assets" | grep -qx "$a" || { echo "::error::$REL has no asset $a"; exit 1; }
-          done
+          # newest b<N> build release that already has the Windows CUDA assets
+          # (v<x.y.z> releases and builds still being published are skipped)
+          REL=$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=30" --jq "
+            [ .[] | select(.draft | not) | select(.tag_name | test(\"^b[0-9]+$\")) | .tag_name as \$t
+                  | select([.assets[].name] | index(\"llama-\(\$t)-bin-win-cuda-${CUDA_VERSION}-x64.zip\"))
+                  | select([.assets[].name] | index(\"cudart-llama-bin-win-cuda-${CUDA_VERSION}-x64.zip\")) ]
+            | sort_by(.tag_name | ltrimstr(\"b\") | tonumber) | last | .tag_name // empty")
+          if [ -z "$REL" ]; then
+            echo "::error::no recent ${UPSTREAM_REPO} b<N> release has the Windows CUDA ${CUDA_VERSION} assets"
+            exit 1
+          fi
+          echo "upstream release: $REL"
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
           git fetch --no-tags upstream "+refs/tags/$REL:refs/tags/$REL"
           echo "UPSTREAM_RELEASE=$REL" >> "$GITHUB_ENV"
