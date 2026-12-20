@@ -2,7 +2,7 @@ name: Sync, patch and release (Windows x64 CUDA 13)
 
 # 1. fast-forwards this fork's `master` to ggml-org/llama.cpp `master` (needs secret SYNC_TOKEN)
 # 2. rebases the commits of the patch branch (default `sd-image-video`) onto upstream master
-# 3. builds Windows x64 CUDA 13.5 binaries (llama-server + ggml-cuda + sd-server unsloth/leejet)
+# 3. builds Windows x64 CUDA 13.5 binaries (llama-server + ggml-cuda + sd-server from unslothai/stable-diffusion.cpp)
 # 4. publishes a GitHub release with the same assets layout as upstream:
 #      llama-<tag>-bin-win-cuda-13.5-x64.zip   (Windows x64 (CUDA 13))
 #      cudart-llama-bin-win-cuda-13.5-x64.zip  (CUDA 13.5 DLLs)
@@ -98,7 +98,6 @@ jobs:
       build_commit: ${{ steps.info.outputs.build_commit }}
       tag: ${{ steps.info.outputs.tag }}
       build: ${{ steps.exists.outputs.build }}
-      sd_variants: ${{ steps.variants.outputs.list }}
     steps:
       - name: Checkout patch branch
         uses: actions/checkout@v6
@@ -174,17 +173,6 @@ jobs:
           fi
           git format-patch --binary --stdout "$U..HEAD" > ../sd-patches.mbox
           echo "rebased patch series:"; git log --oneline "$U..HEAD"
-
-      - name: Detect stable-diffusion.cpp variants
-        id: variants
-        if: ${{ steps.exists.outputs.build == 'true' }}
-        working-directory: src
-        run: |
-          # one sd-server build per tools/sd/stable-diffusion.cpp-<variant> submodule in the patch
-          list=$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}' |
-                 sed -n 's#^tools/sd/stable-diffusion\.cpp-##p' | jq -R . | jq -sc .)
-          echo "sd-server variants: $list"
-          echo "list=$list" >> "$GITHUB_OUTPUT"
 
       - name: Upload patch series
         if: ${{ steps.exists.outputs.build == 'true' }}
@@ -354,16 +342,12 @@ jobs:
             cudart-llama-bin-win-cuda-${{ env.CUDA_VERSION }}-x64.zip
           retention-days: 7
 
-  # sd-server-<variant>.exe (stable-diffusion.cpp, CUDA), built through the patch's tools/sd CMake
+  # sd-server.exe (unslothai/stable-diffusion.cpp, CUDA), built through the patch's tools/sd CMake (LLAMA_SD)
   windows-sd:
     needs: [prepare]
-    if: ${{ needs.prepare.outputs.build == 'true' && needs.prepare.outputs.sd_variants != '[]' }}
+    if: ${{ needs.prepare.outputs.build == 'true' }}
     runs-on: windows-2022
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: ${{ fromJSON(needs.prepare.outputs.sd_variants) }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -374,7 +358,7 @@ jobs:
       - uses: ./ci/.github/actions/patched-source
         with:
           upstream_sha: ${{ needs.prepare.outputs.upstream_sha }}
-          submodules: tools/sd/stable-diffusion.cpp-${{ matrix.variant }}
+          submodules: tools/sd/stable-diffusion.cpp
 
       - name: Install CUDA Toolkit
         uses: ./src/.github/actions/windows-setup-cuda
@@ -385,40 +369,37 @@ jobs:
       - name: Install Ninja
         run: choco install ninja
 
-      - name: Build sd-server-${{ matrix.variant }}
+      - name: Build sd-server
         shell: cmd
-        env:
-          SD_VARIANT: ${{ matrix.variant }}
         working-directory: src
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
-          for /f %%i in ('powershell -NoProfile -Command "$env:SD_VARIANT.ToUpper()"') do set SD_VARIANT_UPPER=%%i
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
             -DGGML_NATIVE=OFF ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
-            -DLLAMA_SD_%SD_VARIANT_UPPER%=ON ^
+            -DLLAMA_SD=ON ^
             -DLLAMA_SD_BACKEND=CUDA ^
             -DLLAMA_SD_JOBS=%NUMBER_OF_PROCESSORS%
-          cmake --build build --target sd-server-${{ matrix.variant }}
+          cmake --build build --target sd-server
 
       - name: Pack
         shell: bash
         run: |
           mkdir out
-          cp src/build/bin/sd-server-${{ matrix.variant }}.exe out/
+          cp src/build/bin/sd-server.exe out/
           cp src/build/bin/*.dll out/ 2>/dev/null || true
           ls -la out
-          7z a -snl sd-server-${{ matrix.variant }}-win-cuda-x64.zip ./out/*
+          7z a -snl sd-server-win-cuda-x64.zip ./out/*
 
       - uses: actions/upload-artifact@v7
         with:
-          name: win-sd-${{ matrix.variant }}
-          path: sd-server-${{ matrix.variant }}-win-cuda-x64.zip
+          name: win-sd
+          path: sd-server-win-cuda-x64.zip
           retention-days: 7
 
   release:
     needs: [prepare, windows-cpu, windows-cuda, windows-sd]
-    if: ${{ !cancelled() && needs.prepare.outputs.build == 'true' && needs.windows-cpu.result == 'success' && needs.windows-cuda.result == 'success' && (needs.windows-sd.result == 'success' || needs.windows-sd.result == 'skipped') }}
+    if: ${{ needs.prepare.outputs.build == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -437,13 +418,7 @@ jobs:
           # llama-server + tools + CPU backends, then the CUDA backend, then sd-server
           unzip -q artifact/llama-bin-win-cpu-x64.zip -d pkg
           unzip -q -o artifact/llama-bin-win-cuda-x64.zip -d pkg
-          for z in artifact/sd-server-*-win-cuda-x64.zip; do
-            [ -e "$z" ] && unzip -q -n "$z" -d pkg
-          done
-          # plain sd-server = unsloth variant if built (preferred, see docs/sd-image-video.md), else the only one
-          for v in unsloth leejet; do
-            if [ -f "pkg/sd-server-$v.exe" ]; then cp "pkg/sd-server-$v.exe" pkg/sd-server.exe; break; fi
-          done
+          unzip -q -n artifact/sd-server-win-cuda-x64.zip -d pkg
           ls -la pkg
           (cd pkg && zip -qr "../release/llama-${TAG}-bin-win-cuda-${CUDA_VERSION}-x64.zip" .)
           cp "artifact/cudart-llama-bin-win-cuda-${CUDA_VERSION}-x64.zip" release/

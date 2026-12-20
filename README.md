@@ -17,7 +17,7 @@ This fork keeps three kinds of branches:
 3. **build** (in parallel, Windows runners):
    - `windows-cpu`: llama-server and tools with all CPU backends (upstream `windows-cpu` recipe, LLVM) and the web UI built from source.
    - `windows-cuda`: `ggml-cuda.dll` with CUDA 13.5 and the CUDA runtime DLLs (upstream `windows-cuda` recipe).
-   - `windows-sd`: one `sd-server-<variant>.exe` with CUDA per `tools/sd/stable-diffusion.cpp-<variant>` submodule in the patch, through its `tools/sd` CMake.
+   - `windows-sd`: `sd-server.exe` (unslothai/stable-diffusion.cpp) with CUDA, through the patch's `tools/sd` CMake (`LLAMA_SD=ON`).
 4. **release**: publishes release `b<upstream build number>-sd.<sd-image-video sha>` with
    - `llama-<tag>-bin-win-cuda-13.5-x64.zip`: Windows x64 (CUDA 13)
    - `cudart-llama-bin-win-cuda-13.5-x64.zip`: CUDA 13.5 DLLs
