@@ -1,0 +1,51 @@
+name: "Patched llama.cpp source"
+description: >
+  Checks out ggml-org/llama.cpp at the given commit into ./src and applies the
+  sd-image-video patch series produced by the prepare job (artifact "sd-patches").
+inputs:
+  upstream_sha:
+    description: "ggml-org/llama.cpp commit to build"
+    required: true
+  submodules:
+    description: "space separated submodule paths to init recursively (optional)"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Keep line endings as in the repository
+      shell: bash
+      run: git config --global core.autocrlf false
+
+    - name: Checkout ggml-org/llama.cpp
+      uses: actions/checkout@v6
+      with:
+        repository: ggml-org/llama.cpp
+        ref: ${{ inputs.upstream_sha }}
+        path: src
+        fetch-depth: 1
+        persist-credentials: false
+
+    - name: Download patch series
+      uses: actions/download-artifact@v8
+      with:
+        name: sd-patches
+        path: patches
+
+    - name: Apply patches
+      shell: bash
+      run: |
+        cd src
+        git -c user.name="llama-sd ci" -c user.email="ci@users.noreply.github.com" \
+          am --committer-date-is-author-date ../patches/sd-patches.mbox
+        git log --oneline -n 20
+
+    - name: Init submodules
+      if: ${{ inputs.submodules != '' }}
+      shell: bash
+      run: |
+        cd src
+        git submodule sync
+        git submodule update --init --recursive -- ${{ inputs.submodules }}
+        git submodule status --recursive

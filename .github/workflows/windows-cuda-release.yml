@@ -1,0 +1,427 @@
+name: Sync, patch and release (Windows x64 CUDA 13)
+
+# 1. fast-forwards this fork's `master` to ggml-org/llama.cpp `master` (needs secret SYNC_TOKEN)
+# 2. rebases the commits of the patch branch (default `sd-image-video`) onto upstream master
+# 3. builds Windows x64 CUDA 13.5 binaries (llama-server + ggml-cuda + sd-server unsloth/leejet)
+# 4. publishes a GitHub release with the same assets layout as upstream:
+#      llama-<tag>-bin-win-cuda-13.5-x64.zip   (Windows x64 (CUDA 13))
+#      cudart-llama-bin-win-cuda-13.5-x64.zip  (CUDA 13.5 DLLs)
+#
+# A release is only built when upstream master or the patch branch changed
+# (tag b<upstream build number>-sd.<patch branch sha>), unless "force" is set.
+
+on:
+  schedule:
+    - cron: '0 6 * * *' # daily, 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      patch_branch:
+        description: 'Branch of this repo holding the patch commits (on top of an upstream master commit)'
+        required: false
+        default: 'sd-image-video'
+        type: string
+      force:
+        description: 'Build and release even if a release for this upstream + patch already exists'
+        required: false
+        default: false
+        type: boolean
+      sync_master:
+        description: 'Fast-forward this fork master to upstream master'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: windows-cuda-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: ggml-org/llama.cpp
+  PATCH_BRANCH: ${{ inputs.patch_branch || 'sd-image-video' }}
+  CUDA_VERSION: '13.5'
+  CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON"
+
+jobs:
+  # keep `master` an exact mirror of upstream (fast-forward only, never a force push)
+  sync-master:
+    if: ${{ github.event_name == 'schedule' || inputs.sync_master }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fast-forward master to upstream
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::secret SYNC_TOKEN is not set: master was not synced (see README on the ci branch)"
+            exit 0
+          fi
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=master
+
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      upstream_sha: ${{ steps.info.outputs.upstream_sha }}
+      patch_sha: ${{ steps.info.outputs.patch_sha }}
+      build_number: ${{ steps.info.outputs.build_number }}
+      build_commit: ${{ steps.info.outputs.build_commit }}
+      tag: ${{ steps.info.outputs.tag }}
+      build: ${{ steps.exists.outputs.build }}
+    steps:
+      - name: Checkout patch branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.PATCH_BRANCH }}
+          fetch-depth: 0
+          path: src
+          persist-credentials: false
+
+      - name: Fetch upstream master
+        working-directory: src
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream master
+
+      - name: Resolve versions
+        id: info
+        working-directory: src
+        run: |
+          U=$(git rev-parse upstream/master)
+          S=$(git rev-parse HEAD)
+          N=$(git rev-list --count "$U")
+          TAG="b${N}-sd.${S:0:7}"
+          echo "upstream_sha=$U"            >> "$GITHUB_OUTPUT"
+          echo "patch_sha=$S"               >> "$GITHUB_OUTPUT"
+          echo "build_number=$N"            >> "$GITHUB_OUTPUT"
+          echo "build_commit=${U:0:7}-sd.${S:0:7}" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG"                   >> "$GITHUB_OUTPUT"
+          {
+            echo "### Versions"
+            echo "- upstream \`${UPSTREAM_REPO}@master\`: \`$U\` (b$N)"
+            echo "- patch branch \`${PATCH_BRANCH}\`: \`$S\`"
+            echo "- release tag: \`$TAG\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Skip if already released
+        id: exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.info.outputs.tag }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "Release $TAG already exists, nothing to do."
+            echo "Release \`$TAG\` already exists: nothing new to build." >> "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Rebase patch commits onto upstream master
+        if: ${{ steps.exists.outputs.build == 'true' }}
+        working-directory: src
+        env:
+          U: ${{ steps.info.outputs.upstream_sha }}
+        run: |
+          git config user.name  "llama-sd ci"
+          git config user.email "ci@users.noreply.github.com"
+          BASE=$(git merge-base HEAD "$U")
+          echo "patch branch is based on upstream $(git log -1 --format='%h %s' "$BASE")"
+          echo "patch commits:"; git log --oneline --no-merges "$BASE..HEAD"
+          if ! git rebase --onto "$U" "$BASE" HEAD; then
+            {
+              echo "### Patch does not apply on upstream master"
+              echo "Conflicting files:"
+              echo '```'
+              git diff --name-only --diff-filter=U
+              echo '```'
+              echo "Rebase \`${PATCH_BRANCH}\` onto upstream master, resolve the conflicts and push it, then run this workflow again."
+            } >> "$GITHUB_STEP_SUMMARY"
+            git status
+            git rebase --abort || true
+            exit 1
+          fi
+          git format-patch --binary --stdout "$U..HEAD" > ../sd-patches.mbox
+          echo "rebased patch series:"; git log --oneline "$U..HEAD"
+
+      - name: Upload patch series
+        if: ${{ steps.exists.outputs.build == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: sd-patches
+          path: sd-patches.mbox
+          retention-days: 7
+
+  ui:
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: ci
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - uses: ./ci/.github/actions/patched-source
+        with:
+          upstream_sha: ${{ needs.prepare.outputs.upstream_sha }}
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Build UI
+        working-directory: src/ui/apps/chat
+        env:
+          LLAMA_BUILD_NUMBER: b${{ needs.prepare.outputs.build_number }}
+        run: |
+          npm ci
+          npm run build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: llama-ui
+          path: src/ui/apps/chat/dist/
+          retention-days: 7
+
+  # llama-server and the rest of the tools + CPU backends (same recipe as upstream windows-cpu)
+  windows-cpu:
+    needs: [prepare, ui]
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: ci
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - uses: ./ci/.github/actions/patched-source
+        with:
+          upstream_sha: ${{ needs.prepare.outputs.upstream_sha }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: llama-ui
+          path: src/ui/apps/chat/dist
+
+      - name: Install Ninja and LLVM
+        run: |
+          choco install ninja
+          choco install llvm --version=22.1.8
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: sd-windows-2025-vs2026-x64-cpu
+          evict-old-files: 1d
+
+      - name: Build
+        shell: cmd
+        working-directory: src
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_CPU_ALL_VARIANTS=ON ^
+            -DGGML_OPENMP=ON ^
+            -DGGML_OPENMP_FETCH=ON ^
+            -DLLAMA_BUILD_NUMBER=${{ needs.prepare.outputs.build_number }} ^
+            -DLLAMA_BUILD_COMMIT=${{ needs.prepare.outputs.build_commit }} ^
+            ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release
+
+      - name: Pack
+        run: 7z a -snl llama-bin-win-cpu-x64.zip .\src\build\bin\Release\*
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-cpu
+          path: llama-bin-win-cpu-x64.zip
+          retention-days: 7
+
+  # ggml-cuda.dll + CUDA runtime DLLs (same recipe as upstream windows-cuda)
+  windows-cuda:
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.build == 'true' }}
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: ci
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - uses: ./ci/.github/actions/patched-source
+        with:
+          upstream_sha: ${{ needs.prepare.outputs.upstream_sha }}
+
+      - name: Install CUDA Toolkit
+        uses: ./src/.github/actions/windows-setup-cuda
+        with:
+          cuda_version: ${{ env.CUDA_VERSION }}
+          cuda_arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: sd-windows-2022-x64-cuda-${{ env.CUDA_VERSION }}
+          evict-old-files: 1d
+          max-size: "1G"
+
+      - name: Build
+        shell: cmd
+        working-directory: src
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=OFF ^
+            -DGGML_CUDA=ON ^
+            -DLLAMA_BUILD_BORINGSSL=ON
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build --config Release -j %NINJA_JOBS% --target ggml-cuda
+
+      - name: Pack ggml-cuda
+        run: 7z a -snl llama-bin-win-cuda-x64.zip .\src\build\bin\Release\ggml-cuda.dll
+
+      - name: Pack CUDA runtime
+        run: |
+          $dst='.\cudart\'
+          robocopy "${{ env.CUDA_PATH }}\bin" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "${{ env.CUDA_PATH }}\lib" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "${{ env.CUDA_PATH }}\bin\x64" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          7z a cudart-llama-bin-win-cuda-${{ env.CUDA_VERSION }}-x64.zip $dst\*
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-cuda
+          path: |
+            llama-bin-win-cuda-x64.zip
+            cudart-llama-bin-win-cuda-${{ env.CUDA_VERSION }}-x64.zip
+          retention-days: 7
+
+  # sd-server-<variant>.exe (stable-diffusion.cpp, CUDA), built through the patch's tools/sd CMake
+  windows-sd:
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.build == 'true' }}
+    runs-on: windows-2022
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [unsloth, leejet]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: ci
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - uses: ./ci/.github/actions/patched-source
+        with:
+          upstream_sha: ${{ needs.prepare.outputs.upstream_sha }}
+          submodules: tools/sd/stable-diffusion.cpp-${{ matrix.variant }}
+
+      - name: Install CUDA Toolkit
+        uses: ./src/.github/actions/windows-setup-cuda
+        with:
+          cuda_version: ${{ env.CUDA_VERSION }}
+          cuda_arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: Build sd-server-${{ matrix.variant }}
+        shell: cmd
+        working-directory: src
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_NATIVE=OFF ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DLLAMA_SD_${{ matrix.variant == 'unsloth' && 'UNSLOTH' || 'LEEJET' }}=ON ^
+            -DLLAMA_SD_BACKEND=CUDA ^
+            -DLLAMA_SD_JOBS=%NUMBER_OF_PROCESSORS%
+          cmake --build build --target sd-server-${{ matrix.variant }}
+
+      - name: Pack
+        shell: bash
+        run: |
+          mkdir out
+          cp src/build/bin/sd-server-${{ matrix.variant }}.exe out/
+          cp src/build/bin/*.dll out/ 2>/dev/null || true
+          ls -la out
+          7z a -snl sd-server-${{ matrix.variant }}-win-cuda-x64.zip ./out/*
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-sd-${{ matrix.variant }}
+          path: sd-server-${{ matrix.variant }}-win-cuda-x64.zip
+          retention-days: 7
+
+  release:
+    needs: [prepare, windows-cpu, windows-cuda, windows-sd]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifact
+          merge-multiple: true
+
+      - name: Merge into release zips
+        run: |
+          set -e
+          mkdir -p pkg release
+          # llama-server + tools + CPU backends, then the CUDA backend, then sd-server
+          unzip -q artifact/llama-bin-win-cpu-x64.zip -d pkg
+          unzip -q -o artifact/llama-bin-win-cuda-x64.zip -d pkg
+          unzip -q -n artifact/sd-server-unsloth-win-cuda-x64.zip -d pkg
+          unzip -q -n artifact/sd-server-leejet-win-cuda-x64.zip -d pkg
+          # plain sd-server = unsloth variant (preferred, see docs/sd-image-video.md)
+          cp pkg/sd-server-unsloth.exe pkg/sd-server.exe
+          ls -la pkg
+          (cd pkg && zip -qr "../release/llama-${TAG}-bin-win-cuda-${CUDA_VERSION}-x64.zip" .)
+          cp "artifact/cudart-llama-bin-win-cuda-${CUDA_VERSION}-x64.zip" release/
+          cp artifact/sd-patches.mbox "release/sd-patches-${TAG}.mbox"
+          ls -la release
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          U: ${{ needs.prepare.outputs.upstream_sha }}
+          S: ${{ needs.prepare.outputs.patch_sha }}
+        run: |
+          cat > notes.md <<EOF
+          llama.cpp \`${UPSTREAM_REPO}@${U}\` (b${{ needs.prepare.outputs.build_number }}) + patch branch \`${PATCH_BRANCH}\` @ \`${S}\`.
+
+          **Windows:**
+          - [Windows x64 (CUDA 13)](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/llama-${TAG}-bin-win-cuda-${CUDA_VERSION}-x64.zip) - [CUDA ${CUDA_VERSION} DLLs](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/cudart-llama-bin-win-cuda-${CUDA_VERSION}-x64.zip)
+
+          Extract both zips into the same folder. Includes \`llama-server\`, \`sd-server\` (unsloth), \`sd-server-unsloth\` and \`sd-server-leejet\`.
+          \`sd-patches-${TAG}.mbox\` is the exact patch series applied on top of upstream (\`git am\`).
+          EOF
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" release/* -R "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md --latest
+          fi

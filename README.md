@@ -1,0 +1,34 @@
+# eduardogoncalves/llama.cpp: CI branch
+
+This fork keeps three kinds of branches:
+
+| Branch | What it is |
+| ------ | ---------- |
+| `master` | Exact mirror of [ggml-org/llama.cpp `master`](https://github.com/ggml-org/llama.cpp). Only fast-forwarded by the workflow, never committed to directly. |
+| `sd-image-video` | The patch: commits for image/video generation via stable-diffusion.cpp, on top of an upstream `master` commit. Develop here. |
+| `ci` (default branch) | Only this README and the GitHub Actions workflow. It is the default branch because scheduled workflows run from the default branch, and keeping it apart from `master` lets `master` stay identical to upstream. |
+
+## Workflow: `Sync, patch and release (Windows x64 CUDA 13)`
+
+[`.github/workflows/windows-cuda-release.yml`](.github/workflows/windows-cuda-release.yml) runs daily at 06:00 UTC and on demand (Actions tab, "Run workflow"):
+
+1. **sync-master**: fast-forwards `master` to upstream (`POST /repos/{repo}/merge-upstream`). Needs the `SYNC_TOKEN` secret (below); without it the step only warns.
+2. **prepare**: takes the commits of `sd-image-video` that are not in upstream and rebases them onto the newest upstream `master`. If they no longer apply, the run stops and the summary lists the conflicting files: rebase `sd-image-video` by hand and run again.
+3. **build** (in parallel, Windows runners):
+   - `windows-cpu`: llama-server and tools with all CPU backends (upstream `windows-cpu` recipe, LLVM) and the web UI built from source.
+   - `windows-cuda`: `ggml-cuda.dll` with CUDA 13.5 and the CUDA runtime DLLs (upstream `windows-cuda` recipe).
+   - `windows-sd` (unsloth, leejet): `sd-server-<variant>.exe` with CUDA, through the patch's `tools/sd` CMake.
+4. **release**: publishes release `b<upstream build number>-sd.<sd-image-video sha>` with
+   - `llama-<tag>-bin-win-cuda-13.5-x64.zip`: Windows x64 (CUDA 13)
+   - `cudart-llama-bin-win-cuda-13.5-x64.zip`: CUDA 13.5 DLLs
+   - `sd-patches-<tag>.mbox`: the exact patch series applied
+
+If neither upstream nor `sd-image-video` changed since the last release, the run ends after `prepare`. Use "force" to rebuild anyway.
+
+The release tag points at the `ci` commit that built it; the release notes name the exact upstream and `sd-image-video` commits.
+
+## One-time setup
+
+1. **Enable Actions** on the fork: Actions tab, "I understand my workflows, go ahead and enable them".
+2. **`SYNC_TOKEN` secret** (to keep `master` synced): create a [fine-grained token](https://github.com/settings/personal-access-tokens/new) for this repository only, with *Contents: Read and write* and *Workflows: Read and write*, and save it under Settings > Secrets and variables > Actions as `SYNC_TOKEN`. The built-in `GITHUB_TOKEN` cannot push upstream commits that change `.github/workflows`, so it cannot sync `master`.
+3. Settings > General > Default branch: `ci`.
