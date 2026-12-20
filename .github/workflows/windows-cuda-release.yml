@@ -78,17 +78,24 @@ jobs:
 
           disable_upstream_workflows
           gh api -X POST "repos/$R/merge-upstream" -f branch=master
-          disable_upstream_workflows
 
-          # cancel runs that the master push may have started before they were disabled
+          # GitHub registers a workflow file only when a push first triggers it, so the push above can
+          # start upstream workflows that were never disabled: disable them, cancel their runs, and
+          # delete those runs so the Actions tab only shows this workflow
           sleep 20
-          for status in queued in_progress waiting; do
-            gh api "repos/$R/actions/runs?branch=master&event=push&status=$status&per_page=100" \
-              --jq '.workflow_runs[].id' |
-            while read -r run; do
-              echo "cancelling run $run"
-              gh api -X POST "repos/$R/actions/runs/$run/cancel" || true
-            done
+          disable_upstream_workflows
+          upstream_runs() {
+            gh api "repos/$R/actions/runs?branch=master&event=push&per_page=100" \
+              --jq ".workflow_runs[] | select(.path != \"$OWN_WORKFLOW\") | select($1) | .id"
+          }
+          upstream_runs '.status != "completed"' | while read -r run; do
+            echo "cancelling run $run"
+            gh api -X POST "repos/$R/actions/runs/$run/cancel" || true
+          done
+          sleep 20
+          upstream_runs '.status == "completed"' | while read -r run; do
+            echo "deleting run $run"
+            gh api -X DELETE "repos/$R/actions/runs/$run" || true
           done
 
   prepare:
