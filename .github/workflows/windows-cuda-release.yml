@@ -10,8 +10,9 @@ name: Sync, patch and release (Windows x64 CUDA 13)
 #      llama-<tag>-bin-win-cuda-13.5-x64.zip   (Windows x64 (CUDA 13))
 #      cudart-llama-bin-win-cuda-13.5-x64.zip  (CUDA 13.5 DLLs)
 #
-# A release is only built when the upstream release or the patch branch changed
-# (tag b<upstream build number>-sd.<patch branch sha>), unless "force" is set.
+# The release has the same version and tag as the ggml-org release it is built on (b<N>, tag on the
+# same upstream commit). It is only built when that release or the patch branch changed, unless
+# "force" is set; a newer patch on the same b<N> replaces the assets of that release.
 
 on:
   schedule:
@@ -133,7 +134,7 @@ jobs:
           U=$(git rev-parse "${UPSTREAM_RELEASE}^{commit}")
           S=$(git rev-parse HEAD)
           N=$(git rev-list --count "$U")
-          TAG="b${N}-sd.${S:0:7}"
+          TAG="$UPSTREAM_RELEASE"   # same version and tag as the ggml-org release it is built on
           echo "upstream_release=$UPSTREAM_RELEASE" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=$U"            >> "$GITHUB_OUTPUT"
           echo "patch_sha=$S"               >> "$GITHUB_OUTPUT"
@@ -152,10 +153,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.info.outputs.tag }}
+          S: ${{ steps.info.outputs.patch_sha }}
         run: |
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
-            echo "Release $TAG already exists, nothing to do."
-            echo "Release \`$TAG\` already exists: nothing new to build." >> "$GITHUB_STEP_SUMMARY"
+          # a release b<N> is rebuilt only when the patch branch moved since it was published
+          body=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)
+          if [ -n "$body" ] && grep -q "$S" <<< "$body" && [ "${{ inputs.force }}" != "true" ]; then
+            echo "Release $TAG already has patch $S, nothing to do."
+            echo "Release \`$TAG\` already built with \`${PATCH_BRANCH}\` @ \`$S\`: nothing new to build." >> "$GITHUB_STEP_SUMMARY"
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
             echo "build=true" >> "$GITHUB_OUTPUT"
@@ -336,8 +340,15 @@ jobs:
           mkdir out
           cp src/build/bin/sd-server.exe out/
           cp src/build/bin/*.dll out/ 2>/dev/null || true
+          # licenses of what sd-server.exe statically links
+          sd=src/tools/sd/stable-diffusion.cpp
+          mkdir -p out/licenses
+          cp "$sd/LICENSE"                          out/licenses/LICENSE-stable-diffusion.cpp
+          cp "$sd/ggml/LICENSE"                     out/licenses/LICENSE-stable-diffusion.cpp-ggml
+          cp "$sd/thirdparty/libwebp/COPYING"       out/licenses/LICENSE-libwebp
+          cp "$sd/thirdparty/libwebm/LICENSE.TXT"   out/licenses/LICENSE-libwebm
           ls -la out
-          7z a -snl sd-server-win-cuda-x64.zip ./out/*
+          (cd out && 7z a -snl ../sd-server-win-cuda-x64.zip .)
 
       - uses: actions/upload-artifact@v7
         with:
@@ -397,12 +408,21 @@ jobs:
           **Windows:**
           - [Windows x64 (CUDA 13)](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/llama-${TAG}-bin-win-cuda-${CUDA_VERSION}-x64.zip) - [CUDA ${CUDA_VERSION} DLLs](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/cudart-llama-bin-win-cuda-${CUDA_VERSION}-x64.zip)
 
+          Same version as the ggml-org release; \`sd-server\` and its licenses (\`licenses/\`) come from unslothai/stable-diffusion.cpp.
           Extract both zips into the same folder. \`ggml-cuda.dll\` and the CUDA DLLs are the official ones from ${{ needs.prepare.outputs.upstream_release }}. Includes \`llama-server\` and \`sd-server\` (stable-diffusion.cpp, image/video generation).
           \`sd-patches-${TAG}.mbox\` is the exact patch series applied on top of upstream (\`git am\`).
           EOF
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" release/* --clobber -R "$GITHUB_REPOSITORY"
+            # same ggml release, newer patch: replace the assets and the notes
+            for a in $(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); do
+              gh release delete-asset "$TAG" "$a" -y -R "$GITHUB_REPOSITORY"
+            done
+            gh release upload "$TAG" release/* -R "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md
           else
+            # tag the same upstream commit as ggml-org (present once master is synced), else the ci commit
+            target="$U"
+            gh api "repos/$GITHUB_REPOSITORY/commits/$U" --silent 2>/dev/null || target="$GITHUB_SHA"
             gh release create "$TAG" release/* -R "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md --latest
+              --target "$target" --title "$TAG" --notes-file notes.md --latest
           fi

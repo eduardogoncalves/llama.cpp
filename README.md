@@ -17,14 +17,14 @@ This fork keeps three kinds of branches:
 3. **build** (in parallel, Windows runners):
    - `windows-cpu`: llama-server and tools with all CPU backends (upstream `windows-cpu` recipe, LLVM) and the web UI built from source.
    - `windows-sd`: `sd-server.exe` (unslothai/stable-diffusion.cpp) with CUDA, through the patch's `tools/sd` CMake (`LLAMA_SD=ON`).
-4. **release**: adds `ggml-cuda.dll` and the CUDA 13.5 runtime DLLs from the official `b<N>` release (the patch does not touch ggml, so they are not rebuilt) and publishes release `b<upstream build number>-sd.<sd-image-video sha>` with
+4. **release**: adds `ggml-cuda.dll` and the CUDA 13.5 runtime DLLs from the official `b<N>` release (the patch does not touch ggml, so they are not rebuilt) and publishes a release with the same version and tag as the ggml-org release (`b<N>`, on the same upstream commit) with
    - `llama-<tag>-bin-win-cuda-13.5-x64.zip`: Windows x64 (CUDA 13)
    - `cudart-llama-bin-win-cuda-13.5-x64.zip`: CUDA 13.5 DLLs
    - `sd-patches-<tag>.mbox`: the exact patch series applied
 
-If neither upstream nor `sd-image-video` changed since the last release, the run ends after `prepare`. Use "force" to rebuild anyway.
+If neither the ggml-org release nor `sd-image-video` changed since the last release, the run ends after `prepare`. If only `sd-image-video` changed, the assets of the existing `b<N>` release are replaced. Use "force" to rebuild anyway. The release notes name the exact upstream and `sd-image-video` commits.
 
-The release tag points at the `ci` commit that built it; the release notes name the exact upstream and `sd-image-video` commits.
+`sd-server.exe` ships with the licenses of what it links (`licenses/`: stable-diffusion.cpp, its ggml, libwebp, libwebm).
 
 ## One-time setup
 
