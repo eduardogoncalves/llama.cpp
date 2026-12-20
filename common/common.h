@@ -720,6 +720,9 @@ struct common_params {
     std::string sd_server;           // path to the sd-server executable (default: next to llama-server)
     std::string sd_type;             // "image" or "video" to override the detection, empty = detect
     std::vector<std::pair<std::string, std::string>> sd_opts; // sd-server flags (name without "--", value; empty for a bare flag), in order
+    std::string media_dir;           // folder of the generated media served at /v1/media (default: "media" next to llama-server)
+    std::string media_base_url;      // absolute base URL of the links to the media (default: taken from the request)
+    int         media_ttl = 0;       // seconds to keep a generated media file (0 = forever)
 
     std::vector<std::string> api_keys;
 

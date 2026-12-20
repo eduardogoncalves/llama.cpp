@@ -230,6 +230,10 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.get ("/v1/videos/:id",            ex_wrapper(routes.get_video));
     ctx_http.get ("/v1/videos/:id/content",    ex_wrapper(routes.get_video_content));
     ctx_http.del ("/v1/videos/:id",            ex_wrapper(routes.del_video));
+    ctx_http.get ("/v1/images",                ex_wrapper(routes.get_images));
+    ctx_http.get ("/v1/images/:id",            ex_wrapper(routes.get_image));
+    ctx_http.del ("/v1/images/:id",            ex_wrapper(routes.del_image));
+    ctx_http.get ("/v1/media/:name",           ex_wrapper(routes.get_media)); // generated files, behind the API key like the rest
     ctx_http.ws  ("/v1/realtime",              routes.ws_realtime);
     ctx_http.post("/v1/messages",              ex_wrapper(routes.post_anthropic_messages)); // anthropic messages API
     ctx_http.post("/infill",                   ex_wrapper(routes.post_infill));
@@ -631,6 +635,9 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.get_video                   = models_routes->proxy_video_get;
     routes.get_video_content           = models_routes->proxy_video_get;
     routes.del_video                   = models_routes->proxy_video_delete;
+    // the same for the async image jobs (img_ ids); the files of /v1/media are served by the router itself
+    routes.get_image                   = models_routes->proxy_video_get;
+    routes.del_image                   = models_routes->proxy_video_delete;
     // these have no body to take the model from
     const auto proxy_get_with_model = [&models_routes](const server_http_req & req) -> server_http_res_ptr {
         if (req.get_param("model").empty()) {
@@ -644,6 +651,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     };
     routes.get_audio_voices            = proxy_get_with_model;
     routes.get_videos                  = proxy_get_with_model;
+    routes.get_images                  = proxy_get_with_model;
     routes.ws_realtime                 = models_routes->proxy_ws;
     routes.post_anthropic_messages     = models_routes->proxy_post;
     routes.post_anthropic_count_tokens = models_routes->proxy_post;

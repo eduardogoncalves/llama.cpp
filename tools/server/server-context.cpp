@@ -10,6 +10,7 @@
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
+#include "server-sd.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
 
@@ -6990,6 +6991,12 @@ void server_routes::init_routes() {
     this->get_video               = not_supported;
     this->get_video_content       = not_supported;
     this->del_video               = not_supported;
+    this->get_images              = not_supported;
+    this->get_image               = not_supported;
+    this->del_image               = not_supported;
+    this->get_media = [this](const server_http_req & req) {
+        return server_media_get(params, req);
+    };
 
     this->post_systemone = [this](const server_http_req & req) {
         auto res = create_response();

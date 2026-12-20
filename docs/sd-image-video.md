@@ -219,6 +219,10 @@ curl http://localhost:8080/v1/images/generations -H 'Content-Type: application/j
   -d '{"model":"sd-turbo","prompt":"a lighthouse at dusk","size":"512x512","n":1}' \
   | jq -r '.data[0].b64_json' | base64 -d > out.png
 
+# image generation, a link instead of base64 (see "Image links"); add "async":true to get a job id instead (see "Async image generation")
+curl http://localhost:8080/v1/images/generations -H 'Content-Type: application/json' \
+  -d '{"model":"sd-turbo","prompt":"a lighthouse at dusk","response_format":"url"}'
+
 # image edit (multipart)
 curl http://localhost:8080/v1/images/edits \
   -F model=flux-schnell -F prompt="make it snowy" -F image=@in.png -F size=512x512
@@ -242,6 +246,67 @@ curl -X DELETE http://localhost:8080/v1/videos/<id>
 # voices of a TTS model
 curl "http://localhost:8080/v1/audio/voices?model=kokoro"
 ```
+
+## Image links (`response_format: "url"`)
+
+`/v1/images/generations` and `/v1/images/edits` accept `"response_format": "url"` (OpenAI standard) next to the
+default `b64_json`. The images are written to the media folder and the answer holds `data[i].url` instead of
+`b64_json`; other fields of the entries (`revised_prompt`, ...) are kept.
+
+```bash
+curl http://localhost:8080/v1/images/generations -H 'Content-Type: application/json' \
+  -d '{"model":"sd-turbo","prompt":"a lighthouse at dusk","response_format":"url"}'
+# {"created":...,"data":[{"url":"http://localhost:8080/v1/media/3f0c...e1.png"}]}
+curl http://localhost:8080/v1/media/3f0c...e1.png -o out.png
+```
+
+* Files are named `<random 128-bit hex>.<png|jpeg|webp>` and written atomically (temp file + rename).
+* `GET /v1/media/{name}` is served by the router itself (no model is loaded for it) and by plain instances. Only
+  names of that form are served (no paths, no other files). It needs the API key like every other endpoint
+  (`--api-key`); only `/health` is public, so a browser `<img src>` cannot fetch a link when a key is set.
+* Options (also in a preset, or as env variables):
+  * `--media-dir PATH` / `LLAMA_ARG_MEDIA_DIR`: the folder, created when missing. Default: `media` next to the
+    `llama-server` executable (the router and its children agree on it without being told).
+  * `--media-base-url URL` / `LLAMA_ARG_MEDIA_BASE_URL`: base of the absolute links, e.g. `https://llm.example.com`.
+    Without it the base comes from the request: `X-Forwarded-Proto` / `X-Forwarded-Host`, else the `Host` header
+    (`https` when the server runs with `--ssl-*`, else `http`). The router adds `X-Forwarded-Host` /
+    `X-Forwarded-Proto` to the requests it proxies when the client did not send them, so the links name the
+    address the client used. A reverse proxy in front should set them (or use `--media-base-url`).
+  * `--media-ttl SECONDS` / `LLAMA_ARG_MEDIA_TTL`: delete media files older than this (default `0`: keep forever).
+    The check runs at most once a minute, when a file is written or requested and while an sd model runs; a file
+    past its time is never served.
+* `response_format: "url"` is not available for `/v1/videos` (it has `/v1/videos/{id}/content`).
+
+## Async image generation (extension)
+
+Not part of the OpenAI API: add `"async": true` (JSON, or the form field `async=true`/`1`) to an image
+generation or edit and the answer is `202 Accepted` at once, with a job to poll. It works with both response
+formats (`b64_json` or `url`, as given in the request) and with all the options of the synchronous call,
+including several reference images.
+
+```bash
+curl -i http://localhost:8080/v1/images/generations -H 'Content-Type: application/json' \
+  -d '{"model":"minimax-h3","prompt":"a lighthouse","response_format":"url","async":true}'
+# 202 {"id":"img_6d696e6d61782d6833_6b28590c0000","object":"image.generation","model":"minimax-h3",
+#      "status":"queued","progress":0,"created_at":1797806348,"completed_at":null,"error":null}
+
+curl http://localhost:8080/v1/images/img_6d69..._6b28590c0000     # poll
+# {"id":...,"status":"completed","progress":100,"completed_at":...,"error":null,"data":[{"url":"..."}]}
+
+curl "http://localhost:8080/v1/images?model=minimax-h3"           # list of the jobs (without data)
+curl -X DELETE http://localhost:8080/v1/images/img_6d69..._6b28590c0000
+# {"id":...,"object":"image.generation.deleted","deleted":true}
+```
+
+* `status` is `queued` (waiting for a running generation: sd-server makes one image at a time), `in_progress`,
+  `completed` or `failed` (`error` is `{"code","message"}`). `progress` is `0` while it runs and `100` when done;
+  the synchronous API of sd-server has no step counter, use `/v1/videos` for models with progress.
+* The id names the model, so the router finds it without a `model` field. `GET /v1/images` needs `?model=`.
+* DELETE cancels a job that has not started, and forgets a running one (best effort: sd-server may finish the
+  image it started, its result is dropped). Finished jobs are forgotten after 10 minutes.
+* While a job runs the model is not evicted (`--models-max`) and does not go to sleep
+  (`--sleep-idle-seconds`). Finished jobs live in the memory of the model's process: with `b64_json` the result
+  is lost when the model is unloaded, with `"response_format":"url"` the files stay in the media folder.
 
 ## Limitations
 

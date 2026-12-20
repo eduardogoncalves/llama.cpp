@@ -22,9 +22,11 @@
 #include <cstdio>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <set>
 #include <thread>
 
@@ -283,13 +285,16 @@ static bool hex_decode(const std::string & s, std::string & out) {
     return true;
 }
 
-std::string server_sd_make_video_id(const std::string & model, const std::string & job_id) {
-    return "video_" + hex_encode(model) + "_" + job_id;
+static std::string make_job_id(const char * prefix, const std::string & model, const std::string & job_id) {
+    return prefix + hex_encode(model) + "_" + job_id;
 }
 
-// returns the model name and the sd-server job id of a video id
-static bool parse_video_id(const std::string & id, std::string & model, std::string & job_id) {
-    static const std::string prefix = "video_";
+std::string server_sd_make_video_id(const std::string & model, const std::string & job_id) {
+    return make_job_id("video_", model, job_id);
+}
+
+// returns the model name and the sd-server job id of an id made with `prefix`
+static bool parse_job_id(const std::string & id, const std::string & prefix, std::string & model, std::string & job_id) {
     if (id.compare(0, prefix.size(), prefix) != 0) {
         return false;
     }
@@ -304,9 +309,108 @@ static bool parse_video_id(const std::string & id, std::string & model, std::str
     return true;
 }
 
-std::string server_sd_video_id_model(const std::string & video_id) {
+static bool parse_video_id(const std::string & id, std::string & model, std::string & job_id) {
+    return parse_job_id(id, "video_", model, job_id);
+}
+
+static bool parse_image_id(const std::string & id, std::string & model, std::string & job_id) {
+    return parse_job_id(id, "img_", model, job_id);
+}
+
+std::string server_sd_job_id_model(const std::string & id) {
     std::string model, job_id;
-    return parse_video_id(video_id, model, job_id) ? model : "";
+    if (parse_video_id(id, model, job_id) || parse_image_id(id, model, job_id)) {
+        return model;
+    }
+    return "";
+}
+
+//
+// generated media files
+//
+
+std::string server_media_dir(const common_params & params) {
+    if (!params.media_dir.empty()) {
+        return params.media_dir;
+    }
+    // the router and its children are the same binary, they agree without being told
+    try {
+        return (get_server_exec_path().parent_path() / "media").string();
+    } catch (const std::exception & e) {
+        SRV_WRN("failed to find the folder of llama-server for the media folder: %s\n", e.what());
+    }
+    return "media";
+}
+
+// the extension of a valid media file name "<32 hex digits>.<ext>", empty if the name is not one
+static std::string media_name_ext(const std::string & name) {
+    static const char * exts[] = { "png", "jpg", "jpeg", "webp", "webm", "avi", "mp4" };
+    if (name.size() < 34 || name[32] != '.') {
+        return "";
+    }
+    for (size_t i = 0; i < 32; i++) {
+        const char c = name[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return "";
+        }
+    }
+    const std::string ext = name.substr(33);
+    for (const char * e : exts) {
+        if (ext == e) {
+            return ext;
+        }
+    }
+    return "";
+}
+
+static const char * media_mime(const std::string & ext) {
+    if (ext == "png")  return "image/png";
+    if (ext == "jpg" || ext == "jpeg") return "image/jpeg";
+    if (ext == "webp") return "image/webp";
+    if (ext == "webm") return "video/webm";
+    if (ext == "avi")  return "video/x-msvideo";
+    if (ext == "mp4")  return "video/mp4";
+    return "application/octet-stream";
+}
+
+// --media-ttl: delete the old files, at most once a minute (a write or a request of a file calls it)
+static void media_cleanup(const common_params & params) {
+    if (params.media_ttl <= 0) {
+        return;
+    }
+    static std::atomic<int64_t> last{0}; // 0: never
+    const int64_t t = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() + 1;
+    const int64_t prev = last.load();
+    if (prev != 0 && t - prev < 60) {
+        return;
+    }
+    last.store(t);
+
+    std::error_code ec;
+    const fs::path dir = server_media_dir(params);
+    const auto now = fs::file_time_type::clock::now();
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (media_name_ext(it->path().filename().string()).empty()) {
+            continue; // not ours
+        }
+        std::error_code ec2;
+        const auto mtime = fs::last_write_time(it->path(), ec2);
+        if (!ec2 && now - mtime > std::chrono::seconds(params.media_ttl)) {
+            fs::remove(it->path(), ec2);
+        }
+    }
+}
+
+// store the bytes under a random 128-bit name; returns the name of the file
+static std::string media_save(const common_params & params, const std::string & data, const std::string & ext) {
+    media_cleanup(params);
+    std::random_device rd;
+    char name[48];
+    const unsigned r0 = (unsigned) rd(), r1 = (unsigned) rd(), r2 = (unsigned) rd(), r3 = (unsigned) rd();
+    snprintf(name, sizeof(name), "%08x%08x%08x%08x.", r0, r1, r2, r3);
+    const std::string file = std::string(name) + ext;
+    fs_write_atomic(fs::path(server_media_dir(params)) / file, data); // creates the folder, writes a temp file and renames it
+    return file;
 }
 
 json server_sd_architecture(const std::string & sd_type) {
@@ -524,6 +628,23 @@ struct video_job {
     bool is_running() const { return status == "queued" || status == "in_progress"; }
 };
 
+// an async image generation: a worker thread of the bridge runs the same request as the synchronous API
+struct image_job {
+    std::string id;
+    int64_t     created_at   = 0;  // unix seconds
+    int64_t     completed_at = 0;
+    int64_t     done_ms      = 0;  // steady clock, when it was done
+    std::string status       = "queued"; // queued, in_progress, completed, failed
+    int         progress     = 0;
+    std::string error_code;
+    std::string error_message;
+    json        data         = nullptr; // data[] of the result: b64_json or url
+    json        extra        = json::object(); // the other fields of the answer of sd-server
+    std::atomic<bool> cancel{false};
+
+    bool is_running() const { return status == "queued" || status == "in_progress"; }
+};
+
 class sd_bridge {
 public:
     sd_bridge(const common_params & params, server_role & role, std::string alias, std::string sd_exe)
@@ -632,14 +753,24 @@ public:
     // the router asked to exit, or a signal: the grandchild must not outlive us
     void shutdown() {
         std::shared_ptr<sd_proc> p;
+        std::map<std::string, std::thread> workers;
         {
             std::lock_guard<std::mutex> lk(mtx);
             stopping = true;
             p = proc;
+            for (auto & [id, j] : img_jobs) {
+                j->cancel.store(true);
+            }
+            workers.swap(img_threads);
             cv.notify_all();
         }
         if (p) {
             p->kill();
+        }
+        for (auto & [id, t] : workers) {
+            if (t.joinable()) {
+                t.join();
+            }
         }
     }
 
@@ -793,6 +924,139 @@ public:
         }
     }
 
+    //
+    // async image jobs
+    //
+
+    std::mutex img_run; // sd-server makes one image at a time: a job waits here as "queued"
+
+    bool is_stopping() {
+        std::lock_guard<std::mutex> lk(mtx);
+        return stopping;
+    }
+
+    json image_json(const image_job & j, bool with_data) const {
+        json out = j.extra.is_object() ? j.extra : json::object();
+        out.erase("data");
+        json err = nullptr;
+        if (j.status == "failed") {
+            err = {{"code", j.error_code.empty() ? "generation_failed" : j.error_code}, {"message", j.error_message}};
+        }
+        out["id"]           = make_job_id("img_", alias, j.id);
+        out["object"]       = "image.generation";
+        out["model"]        = alias;
+        out["status"]       = j.status;
+        out["progress"]     = j.progress;
+        out["created_at"]   = j.created_at;
+        out["completed_at"] = j.completed_at > 0 ? json(j.completed_at) : json(nullptr);
+        out["error"]        = err;
+        if (with_data && j.status == "completed") {
+            out["data"] = j.data;
+        }
+        return out;
+    }
+
+    // register the job and run `worker` on its own thread; returns the job as the API shows it
+    json add_image_job(const std::function<void(const std::shared_ptr<image_job> &)> & worker) {
+        auto j = std::make_shared<image_job>();
+        j->created_at = unix_s();
+        json out;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (stopping) {
+                throw std::runtime_error("server is shutting down");
+            }
+            static std::atomic<uint64_t> counter{0};
+            char id[40];
+            snprintf(id, sizeof(id), "%llx%04llx", (unsigned long long) unix_s(), (unsigned long long) (counter.fetch_add(1) & 0xffff));
+            j->id = id;
+            img_jobs[j->id] = j;
+            img_workers++;
+            out = image_json(*j, false);
+            img_threads[j->id] = std::thread([this, j, worker]() {
+                try {
+                    worker(j);
+                } catch (const std::exception & e) {
+                    update_image_job(j, [&](image_job & x) { fail_image(x, "generation_failed", e.what()); });
+                }
+                {
+                    std::lock_guard<std::mutex> lk2(mtx);
+                    img_finished.push_back(j->id);
+                    if (img_workers > 0) {
+                        img_workers--;
+                    }
+                    last_activity = now_ms();
+                }
+                report_busy();
+            });
+        }
+        report_busy();
+        return out;
+    }
+
+    void update_image_job(const std::shared_ptr<image_job> & j, const std::function<void(image_job &)> & fn) {
+        std::lock_guard<std::mutex> lk(mtx);
+        fn(*j);
+    }
+
+    static void fail_image(image_job & j, const std::string & code, const std::string & message) {
+        if (!j.is_running()) {
+            return;
+        }
+        j.status        = "failed";
+        j.error_code    = code;
+        j.error_message = message;
+        j.completed_at  = unix_s();
+        j.done_ms       = now_ms();
+    }
+
+    std::shared_ptr<image_job> get_image_job(const std::string & id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = img_jobs.find(id);
+        return it == img_jobs.end() ? nullptr : it->second;
+    }
+
+    // a snapshot of the job under the lock
+    bool snapshot_image_job(const std::string & id, json & out, bool with_data) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = img_jobs.find(id);
+        if (it == img_jobs.end()) {
+            return false;
+        }
+        out = image_json(*it->second, with_data);
+        return true;
+    }
+
+    std::vector<json> list_image_jobs() {
+        std::lock_guard<std::mutex> lk(mtx);
+        std::vector<std::shared_ptr<image_job>> v;
+        for (const auto & [id, j] : img_jobs) {
+            v.push_back(j);
+        }
+        std::sort(v.begin(), v.end(), [](const std::shared_ptr<image_job> & a, const std::shared_ptr<image_job> & b) {
+            return a->created_at > b->created_at;
+        });
+        std::vector<json> out;
+        for (const auto & j : v) {
+            out.push_back(image_json(*j, false));
+        }
+        return out;
+    }
+
+    // cancel (best effort: sd-server may finish what it started) and forget; false when unknown
+    bool delete_image_job(const std::string & id) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            auto it = img_jobs.find(id);
+            if (it == img_jobs.end()) {
+                return false;
+            }
+            it->second->cancel.store(true);
+            img_jobs.erase(it);
+        }
+        return true;
+    }
+
     // the formats sd-server can encode a video as, in the order of preference of this bridge
     std::string pick_video_format(const std::string & wanted) {
         std::lock_guard<std::mutex> lk(mtx);
@@ -831,6 +1095,10 @@ private:
     int                     n_active     = 0;
     int64_t                 last_activity = 0;
     std::map<std::string, video_job> jobs;
+    std::map<std::string, std::shared_ptr<image_job>> img_jobs;
+    std::map<std::string, std::thread> img_threads; // the workers of the async image jobs, joined once they are done
+    std::vector<std::string> img_finished;          // the ids of the workers that ended, see tick_images()
+    int                     img_workers  = 0;       // workers that still run, also of the jobs that were deleted
     std::vector<std::string> vid_formats;
     std::vector<std::string> supported_modes; // img_gen / vid_gen, from the capabilities of sd-server
     bool                    busy_reported = false;
@@ -851,6 +1119,9 @@ private:
     // true while a job needs sd-server: running, or done but not downloaded yet
     // call with mtx held
     bool needs_sd_locked() const {
+        if (img_workers > 0) {
+            return true;
+        }
         const int64_t t = now_ms();
         for (const auto & [id, j] : jobs) {
             if (j.is_running()) {
@@ -868,6 +1139,7 @@ private:
         bool busy = false;
         {
             std::lock_guard<std::mutex> lk(mtx);
+            busy = img_workers > 0;
             for (const auto & [id, j] : jobs) {
                 if (j.is_running()) {
                     busy = true;
@@ -971,7 +1243,38 @@ private:
         supported_modes = std::move(modes);
     }
 
+    // join the finished workers, forget the old results of the image jobs, delete the old media files
+    void tick_images() {
+        std::vector<std::thread> done;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            const int64_t t = now_ms();
+            for (auto it = img_jobs.begin(); it != img_jobs.end();) {
+                if (!it->second->is_running() && t - it->second->done_ms > SD_RETAIN_DONE_MS) {
+                    it = img_jobs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (const auto & id : img_finished) {
+                auto it = img_threads.find(id);
+                if (it != img_threads.end()) {
+                    done.push_back(std::move(it->second));
+                    img_threads.erase(it);
+                }
+            }
+            img_finished.clear();
+        }
+        for (auto & t : done) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        media_cleanup(params);
+    }
+
     void tick() {
+        tick_images();
         // the jobs first: what is done is what the idle check looks at
         std::vector<std::string> running;
         {
@@ -1080,6 +1383,183 @@ json parse_json_field(const json & v) {
     return v;
 }
 
+// true for true, "true" and 1, the forms of a boolean that a multipart form delivers
+bool field_true(const json & body, const char * key) {
+    if (!body.contains(key)) {
+        return false;
+    }
+    const json & v = body.at(key);
+    if (v.is_boolean()) {
+        return v.get<bool>();
+    }
+    if (v.is_number()) {
+        return v.get<double>() != 0;
+    }
+    if (v.is_string()) {
+        const std::string t = sd_lower(v.get<std::string>());
+        return t == "true" || t == "1";
+    }
+    return false;
+}
+
+// the value of a request header, whatever its case
+std::string req_header(const server_http_req & req, const char * name) {
+    for (const auto & [k, v] : req.headers) {
+        if (sd_lower(k) == name) {
+            return v;
+        }
+    }
+    return "";
+}
+
+// the first element of a header that a chain of proxies made a list, if it is fit for a URL
+std::string forwarded_value(std::string v, bool is_host) {
+    v = v.substr(0, v.find(','));
+    const size_t a = v.find_first_not_of(" \t");
+    const size_t z = v.find_last_not_of(" \t");
+    v = a == std::string::npos ? "" : v.substr(a, z - a + 1);
+    for (char c : v) {
+        const bool ok = std::isalnum((unsigned char) c) || c == '.' || c == '-' || c == '_' || (is_host && (c == ':' || c == '[' || c == ']'));
+        if (!ok) {
+            return "";
+        }
+    }
+    return v;
+}
+
+// the base of the links to the media: --media-base-url, else what the client used to reach the server
+// (the router passes X-Forwarded-Host / X-Forwarded-Proto on), else a link without a host
+std::string media_base_url(const common_params & params, const server_http_req & req) {
+    if (!params.media_base_url.empty()) {
+        std::string u = params.media_base_url;
+        while (!u.empty() && u.back() == '/') {
+            u.pop_back();
+        }
+        return u;
+    }
+    std::string host  = forwarded_value(req_header(req, "x-forwarded-host"), true);
+    std::string proto = sd_lower(forwarded_value(req_header(req, "x-forwarded-proto"), false));
+    if (host.empty()) {
+        host = forwarded_value(req_header(req, "host"), true);
+    }
+    if (host.empty()) {
+        return "";
+    }
+    if (proto != "http" && proto != "https") {
+        proto = !params.ssl_file_key.empty() && !params.ssl_file_cert.empty() ? "https" : "http";
+    }
+    return proto + "://" + host;
+}
+
+// a request to the image API of sd-server, as the handlers prepared it
+struct image_request {
+    std::string path;
+    std::string body;
+    std::string format; // response_format: b64_json or url
+    std::string base_url;
+    int32_t     timeout = 0;
+    std::vector<std::pair<std::string, uploaded_file>> files;
+};
+
+// the extension of an image, from its first bytes, else from the output_format of the answer
+std::string image_ext(const std::string & raw, const json & answer) {
+    if (raw.size() > 8 && raw.compare(0, 4, "\x89PNG") == 0) {
+        return "png";
+    }
+    if (raw.size() > 3 && (unsigned char) raw[0] == 0xff && (unsigned char) raw[1] == 0xd8) {
+        return "jpeg";
+    }
+    if (raw.size() > 12 && raw.compare(0, 4, "RIFF") == 0 && raw.compare(8, 4, "WEBP") == 0) {
+        return "webp";
+    }
+    const std::string f = answer.is_object() ? json_value(answer, "output_format", std::string()) : std::string();
+    return f == "jpeg" || f == "jpg" ? "jpeg" : f == "webp" ? "webp" : "png";
+}
+
+// response_format = url: the images of the answer go to the media folder, the entries link to them
+void images_to_urls(const common_params & params, json & answer, const std::string & base_url) {
+    if (!answer.is_object() || !answer.contains("data") || !answer.at("data").is_array()) {
+        throw std::runtime_error("sd-server returned no images");
+    }
+    for (auto & item : answer["data"]) {
+        if (!item.is_object() || !item.contains("b64_json") || !item.at("b64_json").is_string()) {
+            continue;
+        }
+        const std::string raw = base64::decode(item.at("b64_json").get<std::string>());
+        const std::string file = media_save(params, raw, image_ext(raw, answer));
+        item.erase("b64_json");
+        item["url"] = base_url + "/v1/media/" + file;
+    }
+}
+
+// send the request to sd-server and read the whole answer; status 0 when `stop` ended it
+sd_reply call_sd_images(int port, const image_request & r, const std::function<bool()> & stop) {
+    std::map<std::string, std::string> headers = {{"Content-Type", "application/json"}};
+    server_http_proxy proxy("POST", "http", "127.0.0.1", port, r.path, headers, r.body, r.files, stop, r.timeout, r.timeout);
+    sd_reply out;
+    std::string chunk;
+    while (true) {
+        chunk.clear();
+        const bool more = proxy.next(chunk);
+        out.body += chunk;
+        if (!more) {
+            break;
+        }
+    }
+    out.status       = stop() ? 0 : proxy.status;
+    out.content_type = proxy.content_type;
+    return out;
+}
+
+// the answer of sd-server as the answer of the API, an error as the exception
+json image_answer(const common_params & params, const sd_reply & rep, const image_request & r) {
+    if (rep.status != 200) {
+        throw std::runtime_error(sd_error_message(rep.body));
+    }
+    json answer = json::parse_no_throw(rep.body);
+    if (!answer.is_object()) {
+        throw std::runtime_error("sd-server returned an invalid answer");
+    }
+    if (r.format == "url") {
+        images_to_urls(params, answer, r.base_url);
+    }
+    return answer;
+}
+
+// body of the worker of an async image job
+void run_image_job(sd_bridge & b, const std::shared_ptr<image_job> & j, const image_request & r) {
+    const auto stop = [&b, &j]() { return j->cancel.load() || b.is_stopping(); };
+    std::unique_lock<std::mutex> turn(b.img_run, std::defer_lock);
+    while (!turn.try_lock()) {
+        if (stop()) {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (stop()) {
+        return;
+    }
+    b.update_image_job(j, [](image_job & x) { x.status = "in_progress"; });
+    lease_guard lease(b); // starts sd-server if it sleeps
+    const sd_reply rep = call_sd_images(lease.port, r, stop);
+    if (stop()) {
+        return; // deleted, or the server stops
+    }
+    try {
+        json answer = image_answer(b.params, rep, r);
+        b.update_image_job(j, [&](image_job & x) {
+            x.data         = answer.at("data");
+            x.extra        = answer;
+            x.status       = "completed";
+            x.progress     = 100;
+            x.completed_at = unix_s();
+            x.done_ms      = now_ms();
+        });
+    } catch (const std::exception & e) {
+        b.update_image_job(j, [&](image_job & x) { sd_bridge::fail_image(x, rep.status >= 400 ? "sd_server_error" : "generation_failed", e.what()); });
+    }
+}
+
 // POST /v1/images/generations and /v1/images/edits
 server_http_res_ptr handle_images(sd_bridge & b, const server_http_req & req, const std::string & path) {
     json body = json::parse(req.body);
@@ -1087,11 +1567,13 @@ server_http_res_ptr handle_images(sd_bridge & b, const server_http_req & req, co
         throw std::invalid_argument("the body must be a JSON object or a multipart form");
     }
     const std::string fmt = json_value(body, "response_format", std::string("b64_json"));
-    if (fmt != "b64_json") {
-        // sd-server has no file store to link to
-        return make_err(400, "response_format '" + fmt + "' is not supported, images are returned as b64_json");
+    if (fmt != "b64_json" && fmt != "url") {
+        return make_err(400, "response_format '" + fmt + "' is not supported, expected b64_json or url");
     }
     body.erase("response_format");
+    // extension of the API: answer at once with a job to poll at /v1/images/{id}
+    const bool async = field_true(body, "async");
+    body.erase("async");
 
     // every uploaded part is forwarded in order (several image[] are several reference images)
     std::vector<std::pair<std::string, uploaded_file>> files = req.files_all;
@@ -1159,7 +1641,91 @@ server_http_res_ptr handle_images(sd_bridge & b, const server_http_req & req, co
         }
         body["prompt"] = json_value(body, "prompt", std::string()) + "<sd_cpp_extra_args>" + extra.dump() + "</sd_cpp_extra_args>";
     }
-    return forward_to_sd(b, req, path, body.dump(), b.params.timeout_read, files);
+
+    if (fmt == "b64_json" && !async) {
+        return forward_to_sd(b, req, path, body.dump(), b.params.timeout_read, files);
+    }
+    image_request r;
+    r.path     = path;
+    r.body     = body.dump();
+    r.format   = fmt;
+    r.base_url = media_base_url(b.params, req);
+    r.timeout  = b.params.timeout_read;
+    r.files    = std::move(files);
+    if (async) {
+        // 202: the generation goes on after the answer
+        return make_res(202, b.add_image_job([&b, r = std::move(r)](const std::shared_ptr<image_job> & j) {
+            run_image_job(b, j, r);
+        }));
+    }
+    lease_guard lease(b);
+    const sd_reply rep = call_sd_images(lease.port, r, req.should_stop);
+    if (rep.status == 0) {
+        return make_err(499, "request cancelled");
+    }
+    if (rep.status != 200) {
+        return make_err(rep.status >= 400 && rep.status < 600 ? rep.status : 502, sd_error_message(rep.body));
+    }
+    try {
+        return make_res(200, image_answer(b.params, rep, r));
+    } catch (const std::exception & e) {
+        return make_err(502, e.what());
+    }
+}
+
+// the async image jobs: GET /v1/images/{id}, GET /v1/images, DELETE /v1/images/{id}
+bool resolve_image(sd_bridge & b, const server_http_req & req, std::string & job_id, server_http_res_ptr & res) {
+    std::string model;
+    const std::string id = req.get_param("id");
+    if (!parse_image_id(id, model, job_id) || !b.get_image_job(job_id)) {
+        res = make_err(404, "image '" + id + "' not found (expired, deleted, or the model went to sleep)");
+        return false;
+    }
+    return true;
+}
+
+server_http_res_ptr handle_image_get(sd_bridge & b, const server_http_req & req) {
+    std::string job_id;
+    server_http_res_ptr err;
+    if (!resolve_image(b, req, job_id, err)) {
+        return err;
+    }
+    json out;
+    if (!b.snapshot_image_job(job_id, out, true)) {
+        return make_err(404, "image not found");
+    }
+    return make_res(200, out);
+}
+
+server_http_res_ptr handle_image_list(sd_bridge & b, const server_http_req &) {
+    json data = json::array();
+    for (const auto & j : b.list_image_jobs()) {
+        data.push_back(j);
+    }
+    json out = {
+        {"object",   "list"},
+        {"data",     data},
+        {"has_more", false},
+    };
+    if (!data.empty()) {
+        out["first_id"] = data.front().at("id");
+        out["last_id"]  = data.back().at("id");
+    }
+    return make_res(200, out);
+}
+
+server_http_res_ptr handle_image_delete(sd_bridge & b, const server_http_req & req) {
+    std::string job_id;
+    server_http_res_ptr err;
+    if (!resolve_image(b, req, job_id, err)) {
+        return err;
+    }
+    b.delete_image_job(job_id);
+    return make_res(200, {
+        {"id",      req.get_param("id")},
+        {"object",  "image.generation.deleted"},
+        {"deleted", true},
+    });
 }
 
 // POST /v1/videos: the OpenAI video object on top of the async vid_gen of sd-server
@@ -1400,6 +1966,35 @@ server_http_res_ptr handle_video_delete(sd_bridge & b, const server_http_req & r
 
 } // namespace
 
+server_http_res_ptr server_media_get(const common_params & params, const server_http_req & req) {
+    const std::string name = req.get_param("name");
+    const std::string ext  = media_name_ext(name);
+    if (ext.empty()) {
+        return make_err(404, "media not found");
+    }
+    media_cleanup(params);
+    const fs::path file = fs::path(server_media_dir(params)) / name;
+    std::error_code ec;
+    if (!fs::is_regular_file(file, ec)) {
+        return make_err(404, "media not found");
+    }
+    if (params.media_ttl > 0) {
+        const auto mtime = fs::last_write_time(file, ec);
+        if (!ec && fs::file_time_type::clock::now() - mtime > std::chrono::seconds(params.media_ttl)) {
+            fs::remove(file, ec);
+            return make_err(404, "media not found (expired)");
+        }
+    }
+    std::ifstream f(file, std::ios::binary);
+    if (!f) {
+        return make_err(404, "media not found");
+    }
+    auto res = std::make_unique<server_http_res>();
+    res->content_type = media_mime(ext);
+    res->data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return res;
+}
+
 //
 // the child process
 //
@@ -1495,6 +2090,10 @@ int server_run_sd(
             return handle_images(b, req, "/v1/images/edits");
         }));
     }
+    ctx_http.get ("/v1/images",             wrap([&](const server_http_req & req) { return handle_image_list(b, req);    }));
+    ctx_http.get ("/v1/images/:id",         wrap([&](const server_http_req & req) { return handle_image_get(b, req);     }));
+    ctx_http.del ("/v1/images/:id",         wrap([&](const server_http_req & req) { return handle_image_delete(b, req);  }));
+    ctx_http.get ("/v1/media/:name",        wrap([&](const server_http_req & req) { return server_media_get(params, req); }));
     ctx_http.post("/v1/videos",             wrap([&](const server_http_req & req) { return handle_video_create(b, req);  }));
     ctx_http.get ("/v1/videos",             wrap([&](const server_http_req & req) { return handle_video_list(b, req);    }));
     ctx_http.get ("/v1/videos/:id",         wrap([&](const server_http_req & req) { return handle_video_get(b, req);     }));

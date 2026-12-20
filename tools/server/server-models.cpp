@@ -276,11 +276,28 @@ static bool is_browser_origin_header(const std::string & key) {
     return lower == "origin" || lower.compare(0, 10, "sec-fetch-") == 0;
 }
 
-static std::map<std::string, std::string> child_request_headers(const std::map<std::string, std::string> & headers) {
+static std::string to_lower_copy(const std::string & value);
+
+static std::map<std::string, std::string> child_request_headers(const std::map<std::string, std::string> & headers, bool https) {
     std::map<std::string, std::string> out;
+    bool has_fwd_host  = false;
+    bool has_fwd_proto = false;
+    std::string host;
     for (const auto & [key, value] : headers) {
+        const std::string lowered = to_lower_copy(key);
+        if (lowered == "x-forwarded-host")  has_fwd_host  = true;
+        if (lowered == "x-forwarded-proto") has_fwd_proto = true;
+        if (lowered == "host")              host          = value;
         if (!is_browser_origin_header(key)) {
             out.emplace(key, value);
+        }
+    }
+    // the proxy rewrites Host to the child's address, the child still needs to know how the client reached the router
+    // (it builds absolute links, see response_format=url of the image API)
+    if (!host.empty() && !has_fwd_host) {
+        out.emplace("X-Forwarded-Host", host);
+        if (!has_fwd_proto) {
+            out.emplace("X-Forwarded-Proto", https ? "https" : "http");
         }
     }
     return out;
@@ -2169,7 +2186,7 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             CHILD_ADDR,
             guard->port,
             proxy_path,
-            child_request_headers(req.headers),
+            child_request_headers(req.headers, !base_params.ssl_file_key.empty() && !base_params.ssl_file_cert.empty()),
             req.body,
             req.files_all,
             // a detached request belongs to a replay session
@@ -2643,19 +2660,21 @@ void server_models_routes::init_routes() {
         return models.proxy_request(req, method, models.acquire_request(name, autoload, false, req.should_stop));
     };
 
-    // the video ids of an sd model carry its name; the model is never loaded for them, a video
+    // the video and image job ids of an sd model carry its name; the model is never loaded for them, a video
     // lives in the sd-server that made it
     auto make_video_proxy = [this](const char * method) {
         return [this, method](const server_http_req & req) -> server_http_res_ptr {
             auto res = std::make_unique<server_http_res>();
-            const std::string name = server_sd_video_id_model(req.get_param("id"));
+            const std::string id   = req.get_param("id");
+            const std::string what = id.compare(0, 4, "img_") == 0 ? "image" : "video";
+            const std::string name = server_sd_job_id_model(id);
             const auto meta = name.empty() ? std::nullopt : models.get_meta(name);
             if (!meta.has_value() || !meta->is_sd) {
-                res_err(res, format_error_response("video '" + req.get_param("id") + "' not found", ERROR_TYPE_NOT_FOUND));
+                res_err(res, format_error_response(what + " '" + id + "' not found", ERROR_TYPE_NOT_FOUND));
                 return res;
             }
             if (!meta->is_running()) {
-                res_err(res, format_error_response("video not found (model unloaded)", ERROR_TYPE_NOT_FOUND));
+                res_err(res, format_error_response(what + " not found (model unloaded)", ERROR_TYPE_NOT_FOUND));
                 return res;
             }
             return models.proxy_request(req, method, models.acquire_request(meta->name, false, true, req.should_stop));
@@ -3016,7 +3035,7 @@ void server_models_routes::init_routes() {
                 CHILD_ADDR,
                 owner->port,
                 child_path,
-                child_request_headers(req.headers),
+                child_request_headers(req.headers, !params.ssl_file_key.empty() && !params.ssl_file_cert.empty()),
                 req.body,
                 req.files_all,
                 req.should_stop,

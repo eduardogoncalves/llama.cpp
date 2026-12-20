@@ -38,9 +38,15 @@ std::string server_sd_find_server(const common_params & params);
 
 // ids of the video objects carry the model they belong to, so the router can route GET /v1/videos/{id}
 // that has no model field: "video_<hex(model name)>_<job id of sd-server>"
+// the ids of the async image jobs are the same with the prefix "img_": "img_<hex(model name)>_<job id>"
 std::string server_sd_make_video_id(const std::string & model, const std::string & job_id);
-// the model name of a video id, empty if the id is malformed
-std::string server_sd_video_id_model(const std::string & video_id);
+// the model name of a video or image job id, empty if the id is malformed
+std::string server_sd_job_id_model(const std::string & id);
+
+// generated media files (response_format = url): the folder, --media-dir or "media" next to llama-server
+std::string server_media_dir(const common_params & params);
+// GET /v1/media/{name}: serves a file of the media folder, no model involved (router, instance and sd child)
+server_http_res_ptr server_media_get(const common_params & params, const server_http_req & req);
 
 // what /v1/models advertises for --sd-type
 json server_sd_architecture(const std::string & sd_type);

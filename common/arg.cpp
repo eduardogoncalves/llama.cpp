@@ -4026,6 +4026,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--media-dir"}, "PATH",
+        "folder where generated images are stored for response_format=url, served at /v1/media/{name} (default: 'media' next to llama-server)",
+        [](common_params & params, const std::string & value) {
+            params.media_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_DIR"));
+    add_opt(common_arg(
+        {"--media-base-url"}, "URL",
+        "absolute base URL of the links to generated media, e.g. https://llm.example.com (default: taken from the Host / X-Forwarded-* headers of the request)",
+        [](common_params & params, const std::string & value) {
+            params.media_base_url = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_BASE_URL"));
+    add_opt(common_arg(
+        {"--media-ttl"}, "SECONDS",
+        "delete generated media files older than this many seconds (default: 0 = keep forever)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value: cannot be negative");
+            }
+            params.media_ttl = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_TTL"));
+    add_opt(common_arg(
         {"--sd-args"}, "STRING",
         "make this an image / video generation model served by stable-diffusion.cpp's sd-server (router mode): extra arguments passed to sd-server as-is,\n"
         "double quotes group a value with spaces (e.g. --diffusion-model \"D:\\my models\\wan.gguf\" --vae ae.safetensors)",

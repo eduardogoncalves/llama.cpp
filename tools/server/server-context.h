@@ -150,6 +150,10 @@ struct server_routes {
     server_http_context::handler_t get_video;
     server_http_context::handler_t get_video_content;
     server_http_context::handler_t del_video;
+    server_http_context::handler_t get_images;     // async image jobs (extension), GET /v1/images?model=
+    server_http_context::handler_t get_image;      // GET /v1/images/{id}
+    server_http_context::handler_t del_image;
+    server_http_context::handler_t get_media;      // GET /v1/media/{name}: generated files, served by the router and the instances alike
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
