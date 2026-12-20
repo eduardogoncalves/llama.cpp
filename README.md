@@ -13,12 +13,11 @@ This fork keeps three kinds of branches:
 [`.github/workflows/windows-cuda-release.yml`](.github/workflows/windows-cuda-release.yml) runs daily at 06:00 UTC and on demand (Actions tab, "Run workflow"):
 
 1. **sync-master**: fast-forwards `master` to upstream (`POST /repos/{repo}/merge-upstream`). Needs the `SYNC_TOKEN` secret (below); without it the step only warns.
-2. **prepare**: takes the commits of `sd-image-video` that are not in upstream and rebases them onto the newest upstream `master`. If they no longer apply, the run stops and the summary lists the conflicting files: rebase `sd-image-video` by hand and run again.
+2. **prepare**: takes the commits of `sd-image-video` that are not in upstream and rebases them onto the latest official upstream release (`b<N>`, at most a few hours behind `master`). If they no longer apply, the run stops and the summary lists the conflicting files: rebase `sd-image-video` by hand and run again.
 3. **build** (in parallel, Windows runners):
    - `windows-cpu`: llama-server and tools with all CPU backends (upstream `windows-cpu` recipe, LLVM) and the web UI built from source.
-   - `windows-cuda`: `ggml-cuda.dll` with CUDA 13.5 and the CUDA runtime DLLs (upstream `windows-cuda` recipe).
    - `windows-sd`: `sd-server.exe` (unslothai/stable-diffusion.cpp) with CUDA, through the patch's `tools/sd` CMake (`LLAMA_SD=ON`).
-4. **release**: publishes release `b<upstream build number>-sd.<sd-image-video sha>` with
+4. **release**: adds `ggml-cuda.dll` and the CUDA 13.5 runtime DLLs from the official `b<N>` release (the patch does not touch ggml, so they are not rebuilt) and publishes release `b<upstream build number>-sd.<sd-image-video sha>` with
    - `llama-<tag>-bin-win-cuda-13.5-x64.zip`: Windows x64 (CUDA 13)
    - `cudart-llama-bin-win-cuda-13.5-x64.zip`: CUDA 13.5 DLLs
    - `sd-patches-<tag>.mbox`: the exact patch series applied

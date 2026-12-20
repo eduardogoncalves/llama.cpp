@@ -1,13 +1,16 @@
 name: Sync, patch and release (Windows x64 CUDA 13)
 
 # 1. fast-forwards this fork's `master` to ggml-org/llama.cpp `master` (needs secret SYNC_TOKEN)
-# 2. rebases the commits of the patch branch (default `sd-image-video`) onto upstream master
-# 3. builds Windows x64 CUDA 13.5 binaries (llama-server + ggml-cuda + sd-server from unslothai/stable-diffusion.cpp)
+# 2. rebases the commits of the patch branch (default `sd-image-video`) onto the latest
+#    official upstream release (b<N>), so the official CUDA build of that release can be reused
+# 3. builds the Windows x64 binaries the patch changes (llama-server + tools, sd-server with CUDA 13.5);
+#    ggml-cuda.dll and the CUDA 13.5 runtime DLLs are taken from the official b<N> release
+#    (the patch does not touch ggml)
 # 4. publishes a GitHub release with the same assets layout as upstream:
 #      llama-<tag>-bin-win-cuda-13.5-x64.zip   (Windows x64 (CUDA 13))
 #      cudart-llama-bin-win-cuda-13.5-x64.zip  (CUDA 13.5 DLLs)
 #
-# A release is only built when upstream master or the patch branch changed
+# A release is only built when the upstream release or the patch branch changed
 # (tag b<upstream build number>-sd.<patch branch sha>), unless "force" is set.
 
 on:
@@ -93,6 +96,7 @@ jobs:
       contents: read
     outputs:
       upstream_sha: ${{ steps.info.outputs.upstream_sha }}
+      upstream_release: ${{ steps.info.outputs.upstream_release }}
       patch_sha: ${{ steps.info.outputs.patch_sha }}
       build_number: ${{ steps.info.outputs.build_number }}
       build_commit: ${{ steps.info.outputs.build_commit }}
@@ -107,20 +111,30 @@ jobs:
           path: src
           persist-credentials: false
 
-      - name: Fetch upstream master
+      - name: Fetch latest upstream release
         working-directory: src
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          REL=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)
+          echo "latest upstream release: $REL"
+          assets=$(gh api "repos/${UPSTREAM_REPO}/releases/tags/$REL" --jq '.assets[].name')
+          for a in "llama-${REL}-bin-win-cuda-${CUDA_VERSION}-x64.zip" "cudart-llama-bin-win-cuda-${CUDA_VERSION}-x64.zip"; do
+            echo "$assets" | grep -qx "$a" || { echo "::error::$REL has no asset $a"; exit 1; }
+          done
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
-          git fetch --no-tags upstream master
+          git fetch --no-tags upstream "+refs/tags/$REL:refs/tags/$REL"
+          echo "UPSTREAM_RELEASE=$REL" >> "$GITHUB_ENV"
 
       - name: Resolve versions
         id: info
         working-directory: src
         run: |
-          U=$(git rev-parse upstream/master)
+          U=$(git rev-parse "${UPSTREAM_RELEASE}^{commit}")
           S=$(git rev-parse HEAD)
           N=$(git rev-list --count "$U")
           TAG="b${N}-sd.${S:0:7}"
+          echo "upstream_release=$UPSTREAM_RELEASE" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=$U"            >> "$GITHUB_OUTPUT"
           echo "patch_sha=$S"               >> "$GITHUB_OUTPUT"
           echo "build_number=$N"            >> "$GITHUB_OUTPUT"
@@ -128,7 +142,7 @@ jobs:
           echo "tag=$TAG"                   >> "$GITHUB_OUTPUT"
           {
             echo "### Versions"
-            echo "- upstream \`${UPSTREAM_REPO}@master\`: \`$U\` (b$N)"
+            echo "- upstream release \`${UPSTREAM_REPO}@${UPSTREAM_RELEASE}\`: \`$U\`"
             echo "- patch branch \`${PATCH_BRANCH}\`: \`$S\`"
             echo "- release tag: \`$TAG\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -147,7 +161,7 @@ jobs:
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Rebase patch commits onto upstream master
+      - name: Rebase patch commits onto the upstream release
         if: ${{ steps.exists.outputs.build == 'true' }}
         working-directory: src
         env:
@@ -160,7 +174,7 @@ jobs:
           echo "patch commits:"; git log --oneline --no-merges "$BASE..HEAD"
           if ! git rebase --onto "$U" "$BASE" HEAD; then
             {
-              echo "### Patch does not apply on upstream master"
+              echo "### Patch does not apply on upstream ${UPSTREAM_RELEASE}"
               echo "Conflicting files:"
               echo '```'
               git diff --name-only --diff-filter=U
@@ -276,72 +290,6 @@ jobs:
           path: llama-bin-win-cpu-x64.zip
           retention-days: 7
 
-  # ggml-cuda.dll + CUDA runtime DLLs (same recipe as upstream windows-cuda)
-  windows-cuda:
-    needs: [prepare]
-    if: ${{ needs.prepare.outputs.build == 'true' }}
-    runs-on: windows-2022
-    timeout-minutes: 300
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          path: ci
-          sparse-checkout: .github
-          persist-credentials: false
-
-      - uses: ./ci/.github/actions/patched-source
-        with:
-          upstream_sha: ${{ needs.prepare.outputs.upstream_sha }}
-
-      - name: Install CUDA Toolkit
-        uses: ./src/.github/actions/windows-setup-cuda
-        with:
-          cuda_version: ${{ env.CUDA_VERSION }}
-          cuda_arch: x64
-
-      - name: Install Ninja
-        run: choco install ninja
-
-      - name: ccache
-        uses: ggml-org/ccache-action@v1.2.28
-        with:
-          key: sd-windows-2022-x64-cuda-${{ env.CUDA_VERSION }}
-          evict-old-files: 1d
-          max-size: "1G"
-
-      - name: Build
-        shell: cmd
-        working-directory: src
-        run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
-          cmake -S . -B build -G "Ninja Multi-Config" ^
-            -DGGML_BACKEND_DL=ON ^
-            -DGGML_NATIVE=OFF ^
-            -DGGML_CPU=OFF ^
-            -DGGML_CUDA=ON ^
-            -DLLAMA_BUILD_BORINGSSL=ON
-          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
-          cmake --build build --config Release -j %NINJA_JOBS% --target ggml-cuda
-
-      - name: Pack ggml-cuda
-        run: 7z a -snl llama-bin-win-cuda-x64.zip .\src\build\bin\Release\ggml-cuda.dll
-
-      - name: Pack CUDA runtime
-        run: |
-          $dst='.\cudart\'
-          robocopy "${{ env.CUDA_PATH }}\bin" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
-          robocopy "${{ env.CUDA_PATH }}\lib" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
-          robocopy "${{ env.CUDA_PATH }}\bin\x64" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
-          7z a cudart-llama-bin-win-cuda-${{ env.CUDA_VERSION }}-x64.zip $dst\*
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: win-cuda
-          path: |
-            llama-bin-win-cuda-x64.zip
-            cudart-llama-bin-win-cuda-${{ env.CUDA_VERSION }}-x64.zip
-          retention-days: 7
-
   # sd-server.exe (unslothai/stable-diffusion.cpp, CUDA), built through the patch's tools/sd CMake (LLAMA_SD)
   windows-sd:
     needs: [prepare]
@@ -398,7 +346,7 @@ jobs:
           retention-days: 7
 
   release:
-    needs: [prepare, windows-cpu, windows-cuda, windows-sd]
+    needs: [prepare, windows-cpu, windows-sd]
     if: ${{ needs.prepare.outputs.build == 'true' }}
     runs-on: ubuntu-latest
     permissions:
@@ -411,17 +359,29 @@ jobs:
           path: artifact
           merge-multiple: true
 
+      - name: Download official CUDA build (${{ needs.prepare.outputs.upstream_release }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL: ${{ needs.prepare.outputs.upstream_release }}
+        run: |
+          gh release download "$REL" -R "$UPSTREAM_REPO" -D official \
+            -p "llama-${REL}-bin-win-cuda-${CUDA_VERSION}-x64.zip" \
+            -p "cudart-llama-bin-win-cuda-${CUDA_VERSION}-x64.zip"
+          ls -la official
+
       - name: Merge into release zips
+        env:
+          REL: ${{ needs.prepare.outputs.upstream_release }}
         run: |
           set -e
           mkdir -p pkg release
-          # llama-server + tools + CPU backends, then the CUDA backend, then sd-server
+          # llama-server + tools + CPU backends (patched build), then the official ggml-cuda.dll, then sd-server
           unzip -q artifact/llama-bin-win-cpu-x64.zip -d pkg
-          unzip -q -o artifact/llama-bin-win-cuda-x64.zip -d pkg
+          unzip -q -o -j "official/llama-${REL}-bin-win-cuda-${CUDA_VERSION}-x64.zip" ggml-cuda.dll -d pkg
           unzip -q -n artifact/sd-server-win-cuda-x64.zip -d pkg
           ls -la pkg
           (cd pkg && zip -qr "../release/llama-${TAG}-bin-win-cuda-${CUDA_VERSION}-x64.zip" .)
-          cp "artifact/cudart-llama-bin-win-cuda-${CUDA_VERSION}-x64.zip" release/
+          cp "official/cudart-llama-bin-win-cuda-${CUDA_VERSION}-x64.zip" release/
           cp artifact/sd-patches.mbox "release/sd-patches-${TAG}.mbox"
           ls -la release
 
@@ -432,12 +392,12 @@ jobs:
           S: ${{ needs.prepare.outputs.patch_sha }}
         run: |
           cat > notes.md <<EOF
-          llama.cpp \`${UPSTREAM_REPO}@${U}\` (b${{ needs.prepare.outputs.build_number }}) + patch branch \`${PATCH_BRANCH}\` @ \`${S}\`.
+          llama.cpp [${{ needs.prepare.outputs.upstream_release }}](https://github.com/${UPSTREAM_REPO}/releases/tag/${{ needs.prepare.outputs.upstream_release }}) (\`${U}\`) + patch branch \`${PATCH_BRANCH}\` @ \`${S}\`.
 
           **Windows:**
           - [Windows x64 (CUDA 13)](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/llama-${TAG}-bin-win-cuda-${CUDA_VERSION}-x64.zip) - [CUDA ${CUDA_VERSION} DLLs](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/cudart-llama-bin-win-cuda-${CUDA_VERSION}-x64.zip)
 
-          Extract both zips into the same folder. Includes \`llama-server\` and \`sd-server\` (stable-diffusion.cpp, image/video generation).
+          Extract both zips into the same folder. \`ggml-cuda.dll\` and the CUDA DLLs are the official ones from ${{ needs.prepare.outputs.upstream_release }}. Includes \`llama-server\` and \`sd-server\` (stable-diffusion.cpp, image/video generation).
           \`sd-patches-${TAG}.mbox\` is the exact patch series applied on top of upstream (\`git am\`).
           EOF
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
