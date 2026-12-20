@@ -714,6 +714,12 @@ struct common_params {
     bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 
+    // image / video generation models served by a stable-diffusion.cpp sd-server child (server router mode)
+    std::string sd_args;             // extra arguments for sd-server, passed through as-is
+    std::string sd_model;            // sd-server -m PATH
+    std::string sd_server;           // path to the sd-server executable (default: next to llama-server)
+    std::string sd_type = "image";   // "image" or "video": only what /v1/models advertises
+
     std::vector<std::string> api_keys;
 
     std::string ssl_file_key  = "";                                                                         // NOLINT

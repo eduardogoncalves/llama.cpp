@@ -284,7 +284,8 @@ bool server_http_context::init_listener(const common_params & params) {
     });
 
     srv->set_error_handler([](const httplib::Request &, httplib::Response & res) {
-        if (res.status == 404) {
+        // an unmatched route has no content type yet; a handler that answers 404 keeps its own message
+        if (res.status == 404 && !res.has_header("Content-Type")) {
             res.set_content(
                 safe_json_to_str(json {
                     {"error", {

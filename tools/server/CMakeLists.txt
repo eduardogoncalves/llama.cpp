@@ -54,6 +54,8 @@ add_library(${TARGET}
     server-models.h
     server-models-sched.cpp
     server-models-sched.h
+    server-sd.cpp
+    server-sd.h
     server-service.cpp
     server-service.h
 )

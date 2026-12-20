@@ -398,6 +398,12 @@ void server_models_sched::enqueue_measure(const std::string & name, bool front) 
     if (it == models.mapping.end() || it->second.meta.memory.status != SERVER_MODEL_MEMORY_UNMEASURED) {
         return;
     }
+    if (it->second.meta.is_sd) {
+        // sd-server allocates in its own process on the first job, there is nothing to measure: no memory limit for it
+        it->second.meta.memory.status     = SERVER_MODEL_MEMORY_FAILED;
+        it->second.meta.memory.n_attempts = 2;
+        return;
+    }
     auto pos = std::find(measure_queue.begin(), measure_queue.end(), name);
     if (pos != measure_queue.end()) {
         if (!front) {

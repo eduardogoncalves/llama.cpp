@@ -813,6 +813,7 @@ enum server_role_type {
     SERVER_ROLE_INSTANCE, // serves one model, standalone or as a child of a router
     SERVER_ROLE_DOWNLOAD, // child of a router: download a model, report the progress, exit
     SERVER_ROLE_MEASURE,  // child of a router: report the memory the model needs without loading it, exit
+    SERVER_ROLE_SD,       // child of a router: bridge to a stable-diffusion.cpp sd-server, see server-sd.h
 };
 
 static inline const char * server_role_type_to_str(server_role_type role) {
@@ -821,6 +822,7 @@ static inline const char * server_role_type_to_str(server_role_type role) {
         case SERVER_ROLE_INSTANCE: return "instance";
         case SERVER_ROLE_DOWNLOAD: return "download";
         case SERVER_ROLE_MEASURE:  return "measure";
+        case SERVER_ROLE_SD:       return "sd";
         default: GGML_ASSERT(false && "invalid server_role_type");
     }
 }
@@ -832,6 +834,9 @@ static inline server_role_type server_role_type_from_str(const std::string & str
     }
     if (str == "measure") {
         return SERVER_ROLE_MEASURE;
+    }
+    if (str == "sd") {
+        return SERVER_ROLE_SD;
     }
     return SERVER_ROLE_INSTANCE;
 }
@@ -856,6 +861,7 @@ enum server_state {
     SERVER_STATE_LOADING,
     SERVER_STATE_READY,
     SERVER_STATE_SLEEPING,
+    SERVER_STATE_BUSY, // sent by an sd child while a job runs outside any proxied request, payload = {busy: bool}
 };
 
 static inline std::string server_state_to_str(server_state state) {
@@ -865,6 +871,7 @@ static inline std::string server_state_to_str(server_state state) {
         case SERVER_STATE_LOADING:     return "loading";
         case SERVER_STATE_READY:       return "ready";
         case SERVER_STATE_SLEEPING:    return "sleeping";
+        case SERVER_STATE_BUSY:        return "busy";
         default: GGML_ASSERT(false && "invalid server_state");
     }
 }
@@ -875,6 +882,7 @@ static inline server_state server_state_from_str(const std::string & str) {
     if (str == "loading")     return SERVER_STATE_LOADING;
     if (str == "ready")       return SERVER_STATE_READY;
     if (str == "sleeping")    return SERVER_STATE_SLEEPING;
+    if (str == "busy")        return SERVER_STATE_BUSY;
     GGML_ASSERT(false && "invalid server_state string");
 }
 

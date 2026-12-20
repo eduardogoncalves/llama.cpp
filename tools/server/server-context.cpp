@@ -6953,6 +6953,44 @@ void server_routes::init_routes() {
         return handle_tts_impl(req, std::move(body));
     };
 
+    this->get_audio_voices = [this](const server_http_req &) {
+        auto res = create_response(true);
+        // note: do NOT use ctx_server here, this endpoint must be accessible during sleep
+        json voices = json::array();
+        if (queue_tasks.is_sleeping()) {
+            std::unique_lock<std::mutex> lock(mutex_cache);
+            voices = json_value(cached_props, "voices", json::array());
+        } else {
+            for (const auto & v : meta->tts_voices) {
+                voices.push_back(v);
+            }
+        }
+        if (voices.empty()) {
+            res->error(format_error_response("This model does not support text-to-speech voices", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        json data = json::array();
+        for (const auto & v : voices) {
+            data.push_back({{"id", v}, {"name", v}});
+        }
+        res->ok({{"object", "list"}, {"data", data}});
+        return res;
+    };
+
+    // image and video generation lives in the sd role, a model server has none
+    auto not_supported = [this](const server_http_req &) {
+        auto res = create_response(true);
+        res->error(format_error_response("this model does not support image or video generation", ERROR_TYPE_NOT_SUPPORTED));
+        return res;
+    };
+    this->post_images_generations = not_supported;
+    this->post_images_edits       = not_supported;
+    this->post_videos             = not_supported;
+    this->get_videos              = not_supported;
+    this->get_video               = not_supported;
+    this->get_video_content       = not_supported;
+    this->del_video               = not_supported;
+
     this->post_systemone = [this](const server_http_req & req) {
         auto res = create_response();
         const auto & decision = ctx_server.decision;

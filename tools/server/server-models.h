@@ -93,6 +93,9 @@ struct server_model_meta {
     json architecture = server_model_architecture_json(false, false, false, {"text"});
     uint32_t n_ctx_train = 0; // trained context, read from the GGUF metadata; 0 when unknown
 
+    // an image / video model served by an sd-server child, see server-sd.h; set by update_caps()
+    bool is_sd = false;
+
     // only populated with --models-memory-margin, see server_models_sched
     server_model_memory_info memory = {};
 
@@ -245,6 +248,7 @@ private:
         std::shared_ptr<server_subproc> subproc; // shared with the monitor thread
         server_model_meta meta;
         int req_count = 0; // number of active proxy requests
+        bool busy = false; // the child reports work outside of any request (a video job), see SERVER_STATE_BUSY
         bool download_stop_requested = false; // a client asked the download to stop (pause or cancel)
 
         // the entry a spawned model took the name of, put back when it exits
@@ -262,7 +266,7 @@ private:
         }
 
         bool can_evict() const {
-            return req_count == 0 && meta.is_ready_or_sleep();
+            return req_count == 0 && !busy && meta.is_ready_or_sleep();
         }
 
         // ask the child to exit (it handles the command on its stdin, see server_role::setup)
@@ -510,6 +514,7 @@ public:
     //     state = loading     -> payload = {} (TODO: add progress info)
     //     state = ready       -> payload = model_info (json) with a "memory" field, or {} if wakeup from sleeping
     //     state = sleeping    -> payload = {}
+    //     state = busy        -> payload = {busy: bool}, sd child only: a job runs, do not evict the model
     //     state = measuring   -> payload = {result: "measured", min, max} or {result: "failed", error}
     void handle_child_state(const std::string & name, server_role_type role, const std::string & raw_input);
 
@@ -545,6 +550,9 @@ struct server_models_routes {
     // handlers using lambda function, so that they can capture `this` without `std::bind`
     server_http_context::handler_t get_router_props;
     server_http_context::handler_t proxy_get;
+    // GET / DELETE /v1/videos/{id}[/content]: the model is encoded in the id
+    server_http_context::handler_t proxy_video_get;
+    server_http_context::handler_t proxy_video_delete;
     server_http_context::handler_t proxy_post;
     server_http_context::ws_handler_t proxy_ws;
 

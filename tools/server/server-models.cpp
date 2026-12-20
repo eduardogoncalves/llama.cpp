@@ -2,6 +2,7 @@
 #include "http.h"
 #include "server-models.h"
 #include "server-context.h"
+#include "server-sd.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -473,6 +474,22 @@ void server_model_meta::update_caps(const common_params & base) {
     // reset to the default so a failed refresh cannot keep old values
     architecture = server_model_architecture_json(false, false, false, {"text"});
     n_ctx_train  = 0;
+    is_sd        = false;
+
+    // an image / video model has no GGUF to read, sd-server owns its files
+    {
+        common_params sd;
+        try {
+            preset.apply_to_params(sd, { "LLAMA_ARG_SD_ARGS", "LLAMA_ARG_SD_MODEL", "LLAMA_ARG_SD_TYPE" });
+        } catch (const std::exception & e) {
+            LOG_WRN("invalid sd options of '%s': %s\n", name.c_str(), e.what());
+        }
+        if (server_sd_enabled(sd)) {
+            is_sd        = true;
+            architecture = server_sd_architecture(sd.sd_type);
+            return;
+        }
+    }
 
     // resolve the model file offline; do not download
     common_params params;
@@ -1385,6 +1402,11 @@ void server_models::load(const std::string & name, const load_options & opts) {
         }
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
 
+        if (opts.role == SERVER_ROLE_INSTANCE && inst.meta.is_sd) {
+            // same binary, but it runs an sd-server instead of loading a model
+            child_env.push_back(std::string(SERVER_ENV_CHILD_ROLE) + "=" + server_role_type_to_str(SERVER_ROLE_SD));
+        }
+
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
             inst.meta.status = SERVER_MODEL_STATUS_DOWNLOADING;
             child_env.push_back(std::string(SERVER_ENV_CHILD_ROLE) + "=" + server_role_type_to_str(SERVER_ROLE_DOWNLOAD));
@@ -1485,6 +1507,7 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
     auto & inst = it->second;
     inst.subproc.reset();
     inst.req_count = 0;
+    inst.busy = false;
     stopping_models.erase(name);
     if (inst.log) {
         inst.log->close();
@@ -2300,6 +2323,17 @@ void server_models::handle_child_state(const std::string & name, server_role_typ
             {
                 update_status(name, { SERVER_MODEL_STATUS_SLEEPING });
             } break;
+        case SERVER_STATE_BUSY:
+            {
+                std::unique_lock<std::mutex> lk(mutex);
+                auto it = mapping.find(name);
+                if (it != mapping.end()) {
+                    it->second.busy = json_value(payload, "busy", false);
+                    if (!it->second.busy) {
+                        sched->tick(lk); // the model is evictable again, a queued request may take its slot
+                    }
+                }
+            } break;
         default:
             // should never happen, but just in case
             GGML_ASSERT(false && "unexpected state from child server");
@@ -2602,6 +2636,27 @@ void server_models_routes::init_routes() {
         }
         return models.proxy_request(req, method, models.acquire_request(name, autoload, false, req.should_stop));
     };
+
+    // the video ids of an sd model carry its name; the model is never loaded for them, a video
+    // lives in the sd-server that made it
+    auto make_video_proxy = [this](const char * method) {
+        return [this, method](const server_http_req & req) -> server_http_res_ptr {
+            auto res = std::make_unique<server_http_res>();
+            const std::string name = server_sd_video_id_model(req.get_param("id"));
+            const auto meta = name.empty() ? std::nullopt : models.get_meta(name);
+            if (!meta.has_value() || !meta->is_sd) {
+                res_err(res, format_error_response("video '" + req.get_param("id") + "' not found", ERROR_TYPE_NOT_FOUND));
+                return res;
+            }
+            if (!meta->is_running()) {
+                res_err(res, format_error_response("video not found (model unloaded)", ERROR_TYPE_NOT_FOUND));
+                return res;
+            }
+            return models.proxy_request(req, method, models.acquire_request(meta->name, false, true, req.should_stop));
+        };
+    };
+    this->proxy_video_get    = make_video_proxy("GET");
+    this->proxy_video_delete = make_video_proxy("DELETE");
 
     this->proxy_ws = [this](const server_http_req & req, server_http_context::ws_conn & conn) {
         std::string name = req.get_param("model");

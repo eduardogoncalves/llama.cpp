@@ -136,6 +136,9 @@ option(LLAMA_BUILD_SERVER    "llama: build server example"                      
 option(LLAMA_BUILD_APP       "llama: build the unified binary"                                                   ${LLAMA_STANDALONE})
 option(LLAMA_BUILD_UI        "llama: build Llama Chat, the embedded chat app, for server"                         OFF)
 option(LLAMA_USE_PREBUILT_UI "llama: use prebuilt UI from HF Bucket when available" ON)
+option(LLAMA_SD_LEEJET  "llama: build the leejet/stable-diffusion.cpp sd-server (image/video generation backend)"  OFF)
+option(LLAMA_SD_UNSLOTH "llama: build the unslothai/stable-diffusion.cpp sd-server (image/video generation backend)" OFF)
+set(LLAMA_SD_BACKEND "" CACHE STRING "llama: stable-diffusion.cpp backend: CPU|CUDA|VULKAN|HIPBLAS|METAL (default: inferred from GGML_*)")
 option(LLAMA_CONNECT         "llama: include the llama-connect tool (downloads a prebuilt binary)"               OFF)
 
 option(LLAMA_TOOLS_INSTALL "llama: install tools" ${LLAMA_TOOLS_INSTALL_DEFAULT})
@@ -254,6 +257,10 @@ endif()
 
 if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
     add_subdirectory(tools)
+endif()
+
+if (LLAMA_SD_LEEJET OR LLAMA_SD_UNSLOTH)
+    add_subdirectory(tools/sd)
 endif()
 
 if (LLAMA_BUILD_APP)

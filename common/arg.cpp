@@ -3990,6 +3990,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--sd-args"}, "STRING",
+        "make this an image / video generation model served by stable-diffusion.cpp's sd-server (router mode): extra arguments passed to sd-server as-is,\n"
+        "double quotes group a value with spaces (e.g. --diffusion-model \"D:\\my models\\wan.gguf\" --vae ae.safetensors)",
+        [](common_params & params, const std::string & value) {
+            params.sd_args = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SD_ARGS"));
+    add_opt(common_arg(
+        {"--sd-model"}, "PATH",
+        "make this an image / video generation model: path of the model file, passed to sd-server as -m",
+        [](common_params & params, const std::string & value) {
+            params.sd_model = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SD_MODEL"));
+    add_opt(common_arg(
+        {"--sd-server"}, "PATH",
+        "path to the sd-server executable (default: sd-server, sd-server-unsloth or sd-server-leejet next to llama-server)",
+        [](common_params & params, const std::string & value) {
+            params.sd_server = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SD_SERVER"));
+    add_opt(common_arg(
+        {"--sd-type"}, "image|video",
+        string_format("kind of media the --sd-args / --sd-model generates, advertised in /v1/models (default: %s)", params.sd_type.c_str()),
+        [](common_params & params, const std::string & value) {
+            if (value != "image" && value != "video") {
+                throw std::invalid_argument("invalid value for --sd-type: expected 'image' or 'video'");
+            }
+            params.sd_type = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SD_TYPE"));
+    add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",
         [](common_params & params) {

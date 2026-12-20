@@ -2,6 +2,7 @@
 #include "server-context.h"
 #include "server-http.h"
 #include "server-models.h"
+#include "server-sd.h"
 #include "server-service.h"
 #include "server-cors-proxy.h"
 #include "server-stream.h"
@@ -217,6 +218,18 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/tts",                      ex_wrapper(routes.post_tts));
     ctx_http.post("/v1/audio/speech",          ex_wrapper(routes.post_speech_oai));
     ctx_http.post("/audio/speech",             ex_wrapper(routes.post_speech_oai));
+    ctx_http.get ("/v1/audio/voices",          ex_wrapper(routes.get_audio_voices));
+    ctx_http.get ("/audio/voices",             ex_wrapper(routes.get_audio_voices));
+    // image and video generation
+    ctx_http.post("/v1/images/generations",    ex_wrapper(routes.post_images_generations));
+    ctx_http.post("/images/generations",       ex_wrapper(routes.post_images_generations));
+    ctx_http.post("/v1/images/edits",          ex_wrapper(routes.post_images_edits));
+    ctx_http.post("/images/edits",             ex_wrapper(routes.post_images_edits));
+    ctx_http.post("/v1/videos",                ex_wrapper(routes.post_videos));
+    ctx_http.get ("/v1/videos",                ex_wrapper(routes.get_videos));
+    ctx_http.get ("/v1/videos/:id",            ex_wrapper(routes.get_video));
+    ctx_http.get ("/v1/videos/:id/content",    ex_wrapper(routes.get_video_content));
+    ctx_http.del ("/v1/videos/:id",            ex_wrapper(routes.del_video));
     ctx_http.ws  ("/v1/realtime",              routes.ws_realtime);
     ctx_http.post("/v1/messages",              ex_wrapper(routes.post_anthropic_messages)); // anthropic messages API
     ctx_http.post("/infill",                   ex_wrapper(routes.post_infill));
@@ -611,6 +624,26 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_transcriptions_oai     = models_routes->proxy_post;
     routes.post_tts                    = models_routes->proxy_post;
     routes.post_speech_oai             = models_routes->proxy_post;
+    routes.post_images_generations     = models_routes->proxy_post;
+    routes.post_images_edits           = models_routes->proxy_post;
+    routes.post_videos                 = models_routes->proxy_post;
+    // a video id names its model, see server_sd_make_video_id()
+    routes.get_video                   = models_routes->proxy_video_get;
+    routes.get_video_content           = models_routes->proxy_video_get;
+    routes.del_video                   = models_routes->proxy_video_delete;
+    // these have no body to take the model from
+    const auto proxy_get_with_model = [&models_routes](const server_http_req & req) -> server_http_res_ptr {
+        if (req.get_param("model").empty()) {
+            auto res = std::make_unique<server_http_res>();
+            res->status = 400;
+            res->data = safe_json_to_str({{"error", format_error_response(
+                "in router mode this endpoint needs the model in the query string: ?model=<name>", ERROR_TYPE_INVALID_REQUEST)}});
+            return res;
+        }
+        return models_routes->proxy_get(req);
+    };
+    routes.get_audio_voices            = proxy_get_with_model;
+    routes.get_videos                  = proxy_get_with_model;
     routes.ws_realtime                 = models_routes->proxy_ws;
     routes.post_anthropic_messages     = models_routes->proxy_post;
     routes.post_anthropic_count_tokens = models_routes->proxy_post;
@@ -952,6 +985,20 @@ static int server_run_instance(common_params & params, server_role & role, commo
 }
 
 //
+// sd: bridge to stable-diffusion.cpp
+//
+
+static int server_run_sd_role(common_params & params, server_role & role, const server_run_opts & opts) {
+    server_signal_handlers sig_handlers;
+    return server_run_sd(params, role, ex_wrapper, [&](std::function<void(int)> on_stop) {
+        shutdown_handler = std::move(on_stop);
+        if (opts.install_signal_handlers) {
+            sig_handlers.install();
+        }
+    });
+}
+
+//
 // entry points
 //
 
@@ -985,6 +1032,7 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     switch (role_type) {
         case SERVER_ROLE_DOWNLOAD: return server_run_download(params, role);
         case SERVER_ROLE_MEASURE:  return server_run_measure(params, role, models_handler);
+        case SERVER_ROLE_SD:       return server_run_sd_role(params, role, opts);
         case SERVER_ROLE_ROUTER:   return server_run_router(params, argc, argv, opts);
         case SERVER_ROLE_INSTANCE: return server_run_instance(params, role, models_handler, opts);
     }

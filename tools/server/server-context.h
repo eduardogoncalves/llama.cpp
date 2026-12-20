@@ -141,6 +141,15 @@ struct server_routes {
     server_http_context::handler_t post_rerank;
     server_http_context::handler_t post_tts;
     server_http_context::handler_t post_speech_oai;
+    server_http_context::handler_t get_audio_voices;
+    // image / video generation: served by an sd child, see server-sd.h; an instance answers "not supported"
+    server_http_context::handler_t post_images_generations;
+    server_http_context::handler_t post_images_edits;
+    server_http_context::handler_t post_videos;
+    server_http_context::handler_t get_videos;
+    server_http_context::handler_t get_video;
+    server_http_context::handler_t get_video_content;
+    server_http_context::handler_t del_video;
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
