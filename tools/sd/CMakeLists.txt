@@ -28,10 +28,13 @@ if (NOT _sd_backend STREQUAL "CPU")
     list(APPEND _sd_backend_args -DSD_${_sd_backend}=ON)
 endif()
 if (_sd_backend STREQUAL "CUDA" AND CMAKE_CUDA_ARCHITECTURES)
-    list(APPEND _sd_backend_args "-DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}")
+    # a list such as "75-real;86-real" travels through CMAKE_ARGS with LIST_SEPARATOR
+    string(REPLACE ";" "|" _sd_cuda_archs "${CMAKE_CUDA_ARCHITECTURES}")
+    list(APPEND _sd_backend_args "-DCMAKE_CUDA_ARCHITECTURES=${_sd_cuda_archs}")
 endif()
 if (_sd_backend STREQUAL "HIPBLAS" AND AMDGPU_TARGETS)
-    list(APPEND _sd_backend_args "-DAMDGPU_TARGETS=${AMDGPU_TARGETS}")
+    string(REPLACE ";" "|" _sd_amdgpu_targets "${AMDGPU_TARGETS}")
+    list(APPEND _sd_backend_args "-DAMDGPU_TARGETS=${_sd_amdgpu_targets}")
 endif()
 
 # stable-diffusion.cpp translation units are memory hungry; keep the nested
@@ -67,7 +70,12 @@ if (CMAKE_TOOLCHAIN_FILE)
     list(APPEND _sd_common_args -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE})
 endif()
 if (CMAKE_OSX_ARCHITECTURES)
-    list(APPEND _sd_common_args "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}")
+    string(REPLACE ";" "|" _sd_osx_archs "${CMAKE_OSX_ARCHITECTURES}")
+    list(APPEND _sd_common_args "-DCMAKE_OSX_ARCHITECTURES=${_sd_osx_archs}")
+endif()
+# without this the nested ggml defaults to -march=native and, for CUDA, the arch of the build machine's GPU
+if (DEFINED GGML_NATIVE)
+    list(APPEND _sd_common_args -DGGML_NATIVE=${GGML_NATIVE})
 endif()
 if (CMAKE_MSVC_RUNTIME_LIBRARY)
     list(APPEND _sd_common_args "-DCMAKE_MSVC_RUNTIME_LIBRARY=${CMAKE_MSVC_RUNTIME_LIBRARY}")
@@ -98,6 +106,7 @@ ExternalProject_Add(sd-server
     CMAKE_GENERATOR  "${CMAKE_GENERATOR}"
     CMAKE_GENERATOR_PLATFORM "${CMAKE_GENERATOR_PLATFORM}"
     CMAKE_GENERATOR_TOOLSET  "${CMAKE_GENERATOR_TOOLSET}"
+    LIST_SEPARATOR   |
     CMAKE_ARGS       ${_sd_common_args} ${_sd_backend_args}
     BUILD_COMMAND    ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${_sd_build_cfg} --target sd-server --parallel ${LLAMA_SD_JOBS}
     INSTALL_COMMAND  ""
