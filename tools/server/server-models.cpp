@@ -476,17 +476,23 @@ void server_model_meta::update_caps(const common_params & base) {
     n_ctx_train  = 0;
     is_sd        = false;
 
-    // an image / video model has no GGUF to read, sd-server owns its files
+    // an image / video model is not loaded by llama.cpp, sd-server owns its files
     {
         common_params sd;
+        std::set<std::string> keys = { "LLAMA_ARG_MODEL", "LLAMA_ARG_SD_ARGS", "LLAMA_ARG_SD_MODEL", "LLAMA_ARG_SD_TYPE" };
+        for (const auto & [opt, val] : preset.options) {
+            if (opt.is_sd && opt.env) {
+                keys.insert(opt.env);
+            }
+        }
         try {
-            preset.apply_to_params(sd, { "LLAMA_ARG_SD_ARGS", "LLAMA_ARG_SD_MODEL", "LLAMA_ARG_SD_TYPE" });
+            preset.apply_to_params(sd, keys);
         } catch (const std::exception & e) {
             LOG_WRN("invalid sd options of '%s': %s\n", name.c_str(), e.what());
         }
         if (server_sd_enabled(sd)) {
             is_sd        = true;
-            architecture = server_sd_architecture(sd.sd_type);
+            architecture = server_sd_architecture(server_sd_guess_type(sd));
             return;
         }
     }

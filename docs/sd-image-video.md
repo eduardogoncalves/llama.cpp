@@ -88,9 +88,10 @@ The OpenAI-style `/v1/videos` API is provided by llama-server on top of `/sdcpp/
 
 ## Preset (.ini) examples
 
-Keys: `sd-type` (`image` or `video`), `sd-model` (primary model file, passed as
-`-m` or `--diffusion-model`), `sd-args` (extra sd-server flags), `sd-server`
-(optional path of the sd-server executable). The section name is the `model` value used in requests.
+A diffusion model is configured like any other model of the preset: `model` is the main file and the
+other keys are the **sd-server flags, spelled exactly as sd-server spells them** (copy the names from the
+stable-diffusion.cpp docs). The section name is the `model` value used in requests. Paths may be quoted;
+booleans are `true` / `false` (rendered as a bare flag for sd-server).
 
 ```ini
 version = 1
@@ -103,34 +104,87 @@ model = D:\models\Qwen3-8B-Q4_K_M.gguf
 ctx-size = 8192
 
 [flux-schnell]
-sd-type = image
-sd-model = D:\models\flux1-schnell-q4_k.gguf
-sd-args = --vae D:\models\ae.safetensors --clip_l D:\models\clip_l.safetensors --t5xxl D:\models\t5xxl_fp16.safetensors --offload-to-cpu --flash-attn on
+model = "D:\models\flux1-schnell-q4_0.gguf"
+vae = D:\models\ae.safetensors
+clip_l = D:\models\clip_l.safetensors
+t5xxl = D:\models\t5xxl_fp16.safetensors
+offload-to-cpu = true
+steps = 4
+cfg-scale = 1.0
 
 [sd-turbo]
-sd-type = image
-sd-model = D:\models\sd_turbo.safetensors
-sd-args = --flash-attn on
-
-[sdxl]
-sd-type = image
-sd-model = D:\models\sd_xl_base_1.0.safetensors
-sd-args = --vae D:\models\sdxl_vae.safetensors --vae-tiling
+; one file with everything: model only
+model = D:\models\sd_turbo.safetensors
+cfg-scale = 1.0
+steps = 1
 
 [qwen-image]
-sd-type = image
-sd-model = D:\models\qwen-image-Q4_K_S.gguf
-sd-args = --vae D:\models\qwen_image_vae.safetensors --llm D:\models\Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf --offload-to-cpu --flash-attn on
+model = D:\models\qwen-image-Q4_K_S.gguf
+vae = D:\models\qwen_image_vae.safetensors
+llm = D:\models\Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf
+offload-to-cpu = true
+flash-attn = on
 
 [wan22-ti2v-5b]
-sd-type = video
-sd-model = D:\models\Wan2.2-TI2V-5B-Q8_0.gguf
-sd-args = --vae D:\models\wan2.2_vae.safetensors --t5xxl D:\models\umt5-xxl-encoder-Q8_0.gguf --offload-to-cpu --flash-attn on
+model = D:\models\Wan2.2-TI2V-5B-Q8_0.gguf
+vae = D:\models\wan2.2_vae.safetensors
+t5xxl = D:\models\umt5-xxl-encoder-Q8_0.gguf
+offload-to-cpu = true
+flash-attn = on
+video-frames = 33
+fps = 16
+
+[wan22-a14b]
+; two experts: low noise = model, high noise = high-noise-diffusion-model
+model = D:\models\Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf
+high-noise-diffusion-model = D:\models\Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf
+vae = D:\models\wan_2.1_vae.safetensors
+t5xxl = D:\models\umt5-xxl-encoder-Q8_0.gguf
+offload-to-cpu = true
 
 [kokoro]
 ; audio/TTS entries use the existing TTS options
 model = D:\models\tts.gguf
 ```
+
+### Keys
+
+| Key | sd-server flag | Notes |
+| --- | --- | --- |
+| `model` | `-m` or `--diffusion-model` | `--diffusion-model` when the section also sets `vae`, `taesd`, `clip_l`, `clip_g`, `clip_vision`, `t5xxl`, `llm` or `llm_vision`, or the GGUF is a standalone diffusion model (flux, sd3, wan, qwen_image, ...); `-m` for a full checkpoint (SD1.5, SDXL, SD-Turbo single file). An explicit `diffusion-model` key wins: `model` is then passed as `-m` |
+| `threads` | `-t` | only when it differs from the default |
+| `flash-attn` | `--flash-attn on\|off` | `auto` is not passed |
+| `diffusion-model`, `high-noise-diffusion-model`, `uncond-diffusion-model` | same | standalone diffusion models |
+| `vae`, `taesd` (`tae`), `vae-format`, `audio-vae`, `audio-encoder` | same | |
+| `clip_l`, `clip_g`, `clip_vision`, `t5xxl`, `llm`, `llm_vision`, `tokenizer`, `embeddings-connectors` | same | the dash spelling (`clip-l`) is accepted too |
+| `control-net`, `upscale-model`, `lora-model-dir`, `embd-dir`, `hires-upscalers-dir` | same | |
+| `ip-adapter`, `motion-module`, `photo-maker`, `pulid-weights`, `video-frames`, `high-noise-sampling-method`, `max-ram`, `attn-type` | same | exist in only one of the two forks: the other sd-server refuses to start with an unknown argument |
+| `type` (weight type, env `LLAMA_ARG_SD_WEIGHT_TYPE`), `tensor-type-rules`, `model-args`, `backend`, `params-backend`, `rpc-servers`, `max-vram`, `conv-direct`, `auto-fit`, `batched-cfg`, `rng`, `sampler-rng`, `prediction`, `lora-apply-mode`, `conditioning-cache-size` | same | runtime |
+| `offload-to-cpu`, `clip-on-cpu`, `vae-on-cpu`, `control-net-cpu`, `vae-tiling`, `temporal-tiling`, `taesd-preview-only`, `diffusion-fa`, `sage-attn`, `eager-load`, `disable-prefetch`, `disable-segmented-compute`, `force-sdxl-vae-conv-scale`, `circular`, `circularx`, `circulary`, `hires`, `disable-image-metadata` | same, bare flag | booleans |
+| `sampling-method`, `high-noise-sampling-method`, `scheduler`, `sigmas`, `steps`, `high-noise-steps`, `clip-skip`, `cfg-scale`, `img-cfg-scale`, `guidance`, `eta`, `flow-shift`, `moe-boundary`, `strength`, `width`, `height`, `video-frames`, `fps`, `cache-mode`, `cache-option`, `extra-sample-args`, `extra-tiling-args`, `vae-tile-size`, `vae-relative-tile-size`, `vae-tile-overlap` | same | defaults of generation requests |
+
+Every key also has an environment variable `LLAMA_ARG_SD_<NAME>` (name uppercased, `-` to `_`) and is listed
+in `llama-server --help` under "stable-diffusion.cpp (image/video models)". Flags that collide with
+llama-server options (`--split-mode`, `--mmap`, `--seed`, `--prompt`, ...) are not mapped: put them in `sd-args`.
+
+Optional advanced keys:
+
+- `sd-args`: any other sd-server flags, as one string (double quotes group values with spaces). Appended last.
+- `sd-type`: `image` or `video`, overrides the detection of what the model generates.
+- `sd-server`: path of the sd-server executable (default: `sd-server`, `sd-server-unsloth` or `sd-server-leejet` next to llama-server).
+- `sd-model`: legacy, same as `model` but always passed as `-m`.
+
+### How a section is recognised as a diffusion model
+
+Any of the keys above (other than `model`, `threads`, `flash-attn`), `sd-args` or `sd-model` is set, or
+`model` is a `.safetensors` / `.ckpt` / `.sft` file, or `model` is a GGUF whose `general.architecture` is a
+diffusion architecture (flux, flux2, sd1, sd2, sdxl, sd3, chroma, hidream, lumina2, qwen_image, z_image, aura,
+pixart, wan, ltxv, hyvid, cosmos, mochi, ...). Anything else is an ordinary llama.cpp model.
+
+Image or video: `sd-type` if set; otherwise, once sd-server runs, its `/sdcpp/v1/capabilities`
+(`supported_modes`: `img_gen` / `vid_gen`); before that (and for `/v1/models` while the model is unloaded) a guess
+from `high-noise-diffusion-model`, `video-frames`, the GGUF architecture and the file name (wan, ltx, hunyuan video,
+cosmos, mochi, ...).
 
 Check the required companion files for each model family in the
 [stable-diffusion.cpp docs](https://github.com/leejet/stable-diffusion.cpp/tree/master/docs).

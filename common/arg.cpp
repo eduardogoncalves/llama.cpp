@@ -86,6 +86,11 @@ common_arg & common_arg::set_spec() {
     return *this;
 }
 
+common_arg & common_arg::set_sd() {
+    is_sd = true;
+    return *this;
+}
+
 common_arg & common_arg::set_preset_only() {
     is_preset_only = true;
     return *this;
@@ -994,6 +999,33 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     return true;
 }
 
+// stable-diffusion.cpp options of a preset, see the SD_OPT_* macros: replace or append, so the last one wins
+static void common_params_set_sd_opt(common_params & params, const char * flag, const std::string & value_in) {
+    const std::string name = flag + 2; // skip the leading "--"
+    // a preset value may be quoted, e.g. vae = "D:\\my models\\ae.safetensors"
+    std::string value = value_in;
+    if (value.size() >= 2 && (value.front() == '"' || value.front() == '\'') && value.back() == value.front()) {
+        value = value.substr(1, value.size() - 2);
+    }
+    for (auto & kv : params.sd_opts) {
+        if (kv.first == name) {
+            kv.second = value;
+            return;
+        }
+    }
+    params.sd_opts.emplace_back(name, value);
+}
+
+static void common_params_unset_sd_opt(common_params & params, const char * flag) {
+    const std::string name = flag + 2;
+    for (auto it = params.sd_opts.begin(); it != params.sd_opts.end(); ++it) {
+        if (it->first == name) {
+            params.sd_opts.erase(it);
+            return;
+        }
+    }
+}
+
 static void common_params_print_usage(common_params_context & ctx_arg) {
     auto print_options = [](std::vector<common_arg *> & options) {
         for (common_arg * opt : options) {
@@ -1004,11 +1036,14 @@ static void common_params_print_usage(common_params_context & ctx_arg) {
     std::vector<common_arg *> common_options;
     std::vector<common_arg *> sampling_options;
     std::vector<common_arg *> spec_options;
+    std::vector<common_arg *> sd_options;
     std::vector<common_arg *> specific_options;
     for (auto & opt : ctx_arg.options) {
         // in case multiple LLAMA_EXAMPLE_* are set, we prioritize the LLAMA_EXAMPLE_* matching current example
         if (opt.is_sampling) {
             sampling_options.push_back(&opt);
+        } else if (opt.is_sd) {
+            sd_options.push_back(&opt);
         } else if (opt.is_spec) {
             spec_options.push_back(&opt);
         } else if (opt.in_example(ctx_arg.ex)) {
@@ -1030,6 +1065,7 @@ static void common_params_print_usage(common_params_context & ctx_arg) {
     print_section("sampling params",         sampling_options);
     print_section("speculative params",      spec_options);
     print_section("example-specific params", specific_options);
+    print_section("stable-diffusion.cpp (image/video models)", sd_options);
 }
 
 static void common_params_print_completion(common_params_context & ctx_arg) {
@@ -4013,7 +4049,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SD_SERVER"));
     add_opt(common_arg(
         {"--sd-type"}, "image|video",
-        string_format("kind of media the --sd-args / --sd-model generates, advertised in /v1/models (default: %s)", params.sd_type.c_str()),
+        "override the kind of media the model generates, advertised in /v1/models (default: detected from the model and from sd-server)",
         [](common_params & params, const std::string & value) {
             if (value != "image" && value != "video") {
                 throw std::invalid_argument("invalid value for --sd-type: expected 'image' or 'video'");
@@ -4021,6 +4057,119 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sd_type = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SD_TYPE"));
+
+    // stable-diffusion.cpp sd-server options, router mode: the preset keys are the sd-server flags and a model that sets
+    // one is an image / video model. They are passed to sd-server as given (first name = the sd-server flag, the others
+    // are aliases); the name of a flag that sd-server does not know makes sd-server refuse to start.
+#define SD_FIRST(a, ...) a
+#define SD_OPT_STR(ENV, HINT, HELP, ...) \
+    add_opt(common_arg( \
+        {__VA_ARGS__}, HINT, \
+        std::string("sd-server --" ) + (SD_FIRST(__VA_ARGS__) + 2) + ": " HELP, \
+        [](common_params & params, const std::string & value) { \
+            common_params_set_sd_opt(params, SD_FIRST(__VA_ARGS__), value); \
+        } \
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SD_" ENV).set_sd())
+#define SD_OPT_FLAG(ENV, NEG, HELP, ...) \
+    add_opt(common_arg( \
+        {__VA_ARGS__}, {NEG}, \
+        std::string("sd-server --" ) + (SD_FIRST(__VA_ARGS__) + 2) + ": " HELP, \
+        [](common_params & params, bool value) { \
+            if (value) { \
+                common_params_set_sd_opt(params, SD_FIRST(__VA_ARGS__), ""); \
+            } else { \
+                common_params_unset_sd_opt(params, SD_FIRST(__VA_ARGS__)); \
+            } \
+        } \
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SD_" ENV).set_sd())
+    SD_OPT_STR("DIFFUSION_MODEL", "PATH", "path to the standalone diffusion model (FLUX, Wan, SD3, Qwen-Image, ...); `model` is used for it when other components are set", "--diffusion-model");
+    SD_OPT_STR("HIGH_NOISE_DIFFUSION_MODEL", "PATH", "path to the standalone high noise diffusion model (Wan2.2 A14B)", "--high-noise-diffusion-model");
+    SD_OPT_STR("UNCOND_DIFFUSION_MODEL", "PATH", "path to the standalone unconditional diffusion model", "--uncond-diffusion-model");
+    SD_OPT_STR("VAE", "PATH", "path to standalone vae model", "--vae");
+    SD_OPT_STR("VAE_FORMAT", "FORMAT", "VAE latent format override: auto, flux, sd3, flux2 or wan", "--vae-format");
+    SD_OPT_STR("TAESD", "PATH", "path to taesd, Tiny AutoEncoder for fast decoding (low quality)", "--taesd", "--tae");
+    SD_OPT_STR("CLIP_L", "PATH", "path to the clip-l text encoder", "--clip_l", "--clip-l");
+    SD_OPT_STR("CLIP_G", "PATH", "path to the clip-g text encoder", "--clip_g", "--clip-g");
+    SD_OPT_STR("CLIP_VISION", "PATH", "path to the clip-vision encoder", "--clip_vision", "--clip-vision");
+    SD_OPT_STR("T5XXL", "PATH", "path to the t5xxl text encoder", "--t5xxl");
+    SD_OPT_STR("LLM", "PATH", "path to the llm text encoder (qwenvl2.5 for qwen-image, mistral-small3.2 for flux2, ...)", "--llm");
+    SD_OPT_STR("LLM_VISION", "PATH", "path to the llm vit", "--llm_vision", "--llm-vision");
+    SD_OPT_STR("TOKENIZER", "PATH", "tokenizer.json path, or main=FILE,clip-l=FILE,clip-g=FILE assignments", "--tokenizer");
+    SD_OPT_STR("EMBEDDINGS_CONNECTORS", "PATH", "path to embeddings connectors (LTXAV or P-H3-Image)", "--embeddings-connectors");
+    SD_OPT_STR("AUDIO_VAE", "PATH", "path to standalone LTX audio vae model", "--audio-vae");
+    SD_OPT_STR("AUDIO_ENCODER", "PATH", "path to wav2vec2 audio encoder model (Wan2.2 S2V)", "--audio-encoder");
+    SD_OPT_STR("CONTROL_NET", "PATH", "path to control net model", "--control-net");
+    SD_OPT_STR("UPSCALE_MODEL", "PATH", "path to esrgan model", "--upscale-model");
+    SD_OPT_STR("LORA_MODEL_DIR", "DIR", "lora model directory", "--lora-model-dir");
+    SD_OPT_STR("EMBD_DIR", "DIR", "textual inversion embeddings directory (SD 1.x/2.x/SDXL only)", "--embd-dir");
+    SD_OPT_STR("HIRES_UPSCALERS_DIR", "DIR", "highres fix upscaler model directory", "--hires-upscalers-dir");
+    SD_OPT_STR("IP_ADAPTER", "PATH", "path to the IP-Adapter model (unsloth fork)", "--ip-adapter");
+    SD_OPT_STR("MOTION_MODULE", "PATH", "path to the motion module (unsloth fork)", "--motion-module");
+    SD_OPT_STR("PHOTO_MAKER", "PATH", "path to the PhotoMaker model (unsloth fork)", "--photo-maker");
+    SD_OPT_STR("PULID_WEIGHTS", "PATH", "path to the PuLID weights (unsloth fork)", "--pulid-weights");
+    SD_OPT_STR("WEIGHT_TYPE", "TYPE", "weight type (f32, f16, q4_0, q8_0, q4_K, ...); default: the type of the weight file", "--type");
+    SD_OPT_STR("TENSOR_TYPE_RULES", "RULES", "weight type per tensor pattern, e.g. \"^text_encoders\\.=q8_0,^model\\.=q4_K\"", "--tensor-type-rules");
+    SD_OPT_STR("MODEL_ARGS", "KEY=VALUE,...", "extra model args", "--model-args");
+    SD_OPT_STR("BACKEND", "SPEC", "runtime backend assignment, e.g. cpu or clip=cpu,vae=cuda0,diffusion=vulkan0", "--backend");
+    SD_OPT_STR("PARAMS_BACKEND", "SPEC", "parameter backend assignment, e.g. disk, cpu, or diffusion=disk,clip=cpu", "--params-backend");
+    SD_OPT_STR("RPC_SERVERS", "HOST:PORT,...", "RPC servers to offload to", "--rpc-servers");
+    SD_OPT_STR("MAX_VRAM", "GiB", "per-device VRAM budget in GiB, e.g. 6 or cuda0=6,vulkan0=4", "--max-vram");
+    SD_OPT_STR("MAX_RAM", "GiB", "host memory budget in GiB for managed weight buffers (leejet fork)", "--max-ram");
+    SD_OPT_STR("CONDITIONING_CACHE_SIZE", "N", "maximum cached conditioning results", "--conditioning-cache-size");
+    SD_OPT_STR("RNG", "RNG", "RNG, one of std_default, cuda, cpu", "--rng");
+    SD_OPT_STR("SAMPLER_RNG", "RNG", "sampler RNG, one of std_default, cuda, cpu", "--sampler-rng");
+    SD_OPT_STR("PREDICTION", "TYPE", "prediction type override (eps, v, edm_v, flow, flux_flow, ...)", "--prediction");
+    SD_OPT_STR("LORA_APPLY_MODE", "MODE", "auto, merge or forward", "--lora-apply-mode");
+    SD_OPT_STR("CONV_DIRECT", "SPEC", "on|off|auto or diffusion/vae/controlnet assignments", "--conv-direct");
+    SD_OPT_STR("ATTN_TYPE", "SPEC", "auto|flash|sage|int8|sol|spark|off or module assignments (leejet fork)", "--attn-type");
+    SD_OPT_STR("AUTO_FIT", "on|off", "move components to another GPU when the weights do not fit (default: on)", "--auto-fit");
+    SD_OPT_STR("BATCHED_CFG", "on|off", "run both CFG branches in one batched forward when supported (default: on)", "--batched-cfg");
+    SD_OPT_STR("SAMPLING_METHOD", "NAME", "default sampling method (euler, euler_a, heun, dpm++2m, lcm, ...)", "--sampling-method");
+    SD_OPT_STR("HIGH_NOISE_SAMPLING_METHOD", "NAME", "sampling method of the high noise model (unsloth fork)", "--high-noise-sampling-method");
+    SD_OPT_STR("SCHEDULER", "NAME", "default sigma scheduler (discrete, karras, simple, ...)", "--scheduler");
+    SD_OPT_STR("SIGMAS", "LIST", "custom sigma values, comma-separated, or a preset name", "--sigmas");
+    SD_OPT_STR("STEPS", "N", "default number of sample steps", "--steps");
+    SD_OPT_STR("HIGH_NOISE_STEPS", "N", "high-noise steps (Wan2.2 A14B)", "--high-noise-steps");
+    SD_OPT_STR("CLIP_SKIP", "N", "ignore last layers of the CLIP network", "--clip-skip");
+    SD_OPT_STR("CFG_SCALE", "F", "default unconditional guidance scale", "--cfg-scale");
+    SD_OPT_STR("IMG_CFG_SCALE", "F", "image guidance scale for inpaint or image edit models", "--img-cfg-scale");
+    SD_OPT_STR("GUIDANCE", "F", "distilled guidance scale for models with guidance input", "--guidance");
+    SD_OPT_STR("ETA", "F", "noise multiplier", "--eta");
+    SD_OPT_STR("FLOW_SHIFT", "F", "shift value for Flow models like SD3.x or Wan", "--flow-shift");
+    SD_OPT_STR("MOE_BOUNDARY", "F", "timestep boundary for the Wan2.2 MoE model", "--moe-boundary");
+    SD_OPT_STR("STRENGTH", "F", "strength for noising/unnoising", "--strength");
+    SD_OPT_STR("WIDTH", "N", "default image width in pixels", "--width");
+    SD_OPT_STR("HEIGHT", "N", "default image height in pixels", "--height");
+    SD_OPT_STR("VIDEO_FRAMES", "N", "default number of video frames (unsloth fork)", "--video-frames");
+    SD_OPT_STR("FPS", "N", "default video fps", "--fps");
+    SD_OPT_STR("CACHE_MODE", "MODE", "caching method: easycache, ucache, dbcache, taylorseer, cache-dit, spectrum", "--cache-mode");
+    SD_OPT_STR("CACHE_OPTION", "KEY=VALUE,...", "named cache params", "--cache-option");
+    SD_OPT_STR("EXTRA_SAMPLE_ARGS", "KEY=VALUE,...", "extra sampler/scheduler/guidance args", "--extra-sample-args");
+    SD_OPT_STR("EXTRA_TILING_ARGS", "KEY=VALUE,...", "extra VAE tiling args", "--extra-tiling-args");
+    SD_OPT_STR("VAE_TILE_SIZE", "WxH", "tile size for vae encode and decode", "--vae-tile-size");
+    SD_OPT_STR("VAE_RELATIVE_TILE_SIZE", "WxH", "relative tile size for vae encode and decode", "--vae-relative-tile-size");
+    SD_OPT_STR("VAE_TILE_OVERLAP", "F", "tile overlap for vae tiling, in fraction of tile size", "--vae-tile-overlap");
+    SD_OPT_FLAG("OFFLOAD_TO_CPU", "--no-offload-to-cpu", "keep the weights in RAM and load them into VRAM when needed", "--offload-to-cpu");
+    SD_OPT_FLAG("CLIP_ON_CPU", "--no-clip-on-cpu", "run the text encoder on the CPU", "--clip-on-cpu");
+    SD_OPT_FLAG("VAE_ON_CPU", "--no-vae-on-cpu", "run the VAE on the CPU", "--vae-on-cpu");
+    SD_OPT_FLAG("CONTROL_NET_CPU", "--no-control-net-cpu", "run the control net on the CPU", "--control-net-cpu");
+    SD_OPT_FLAG("VAE_TILING", "--no-vae-tiling", "process vae encode and decode in spatial tiles to reduce memory usage", "--vae-tiling");
+    SD_OPT_FLAG("TEMPORAL_TILING", "--no-temporal-tiling", "temporal tiling for supported video VAE decode", "--temporal-tiling");
+    SD_OPT_FLAG("TAESD_PREVIEW_ONLY", "--no-taesd-preview-only", "use taesd only for step previews", "--taesd-preview-only");
+    SD_OPT_FLAG("DIFFUSION_FA", "--no-diffusion-fa", "flash attention in the diffusion model only (see also --flash-attn)", "--diffusion-fa");
+    SD_OPT_FLAG("SAGE_ATTN", "--no-sage-attn", "SageAttention in the diffusion model", "--sage-attn");
+    SD_OPT_FLAG("EAGER_LOAD", "--no-eager-load", "read params at model-load time (leejet fork)", "--eager-load");
+    SD_OPT_FLAG("DISABLE_PREFETCH", "--no-disable-prefetch", "disable asynchronous weight prefetch", "--disable-prefetch");
+    SD_OPT_FLAG("DISABLE_SEGMENTED_COMPUTE", "--no-disable-segmented-compute", "force monolithic graph execution", "--disable-segmented-compute");
+    SD_OPT_FLAG("FORCE_SDXL_VAE_CONV_SCALE", "--no-force-sdxl-vae-conv-scale", "force use of conv scale on sdxl vae", "--force-sdxl-vae-conv-scale");
+    SD_OPT_FLAG("CIRCULAR", "--no-circular", "circular padding on both axes for tileable output", "--circular");
+    SD_OPT_FLAG("CIRCULARX", "--no-circularx", "circular padding on the x axis only", "--circularx");
+    SD_OPT_FLAG("CIRCULARY", "--no-circulary", "circular padding on the y axis only", "--circulary");
+    SD_OPT_FLAG("HIRES", "--no-hires", "enable highres fix", "--hires");
+    SD_OPT_FLAG("DISABLE_IMAGE_METADATA", "--no-disable-image-metadata", "do not embed generation metadata in image or video files", "--disable-image-metadata");
+#undef SD_OPT_FLAG
+#undef SD_OPT_STR
+#undef SD_FIRST
     add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",

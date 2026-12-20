@@ -718,7 +718,8 @@ struct common_params {
     std::string sd_args;             // extra arguments for sd-server, passed through as-is
     std::string sd_model;            // sd-server -m PATH
     std::string sd_server;           // path to the sd-server executable (default: next to llama-server)
-    std::string sd_type = "image";   // "image" or "video": only what /v1/models advertises
+    std::string sd_type;             // "image" or "video" to override the detection, empty = detect
+    std::vector<std::pair<std::string, std::string>> sd_opts; // sd-server flags (name without "--", value; empty for a bare flag), in order
 
     std::vector<std::string> api_keys;
 
@@ -1052,6 +1053,7 @@ struct common_gguf_info {
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
     bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
+    std::string          arch;                                         // general.architecture, empty if unknown
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);

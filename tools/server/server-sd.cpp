@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
+#include <cstring>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -31,8 +33,167 @@ namespace fs = std::filesystem;
 // helpers shared with the router
 //
 
+static bool sd_has_opt(const common_params & params, const char * name) {
+    for (const auto & kv : params.sd_opts) {
+        if (kv.first == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::string sd_lower(std::string s) {
+    for (auto & c : s) {
+        c = (char) std::tolower((unsigned char) c);
+    }
+    return s;
+}
+
+static bool sd_ends_with(const std::string & s, const char * suffix) {
+    const size_t n = strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+// general.architecture of the GGUF diffusion models that sd.cpp loads (ComfyUI-GGUF naming and the like); a text
+// model never has one of these. standalone: the file holds only the diffusion model, no text encoder / VAE
+struct sd_arch_info {
+    const char * name;
+    bool         standalone;
+    bool         video;
+};
+
+static const sd_arch_info SD_ARCHS[] = {
+    { "sd1",          false, false }, { "sd2",           false, false }, { "sd",             false, false },
+    { "sdxl",         false, false }, { "sd3",           true,  false }, { "flux",           true,  false },
+    { "flux2",        true,  false }, { "chroma",        true,  false }, { "hidream",        true,  false },
+    { "lumina2",      true,  false }, { "qwen_image",    true,  false }, { "qwen-image",     true,  false },
+    { "z_image",      true,  false }, { "zimage",        true,  false }, { "aura",           true,  false },
+    { "pixart",       true,  false }, { "ovis",          true,  false }, { "anima",          true,  false },
+    { "wan",          true,  true  }, { "wan2",          true,  true  }, { "ltxv",           true,  true  },
+    { "ltx",          true,  true  }, { "hyvid",         true,  true  }, { "hunyuan_video",  true,  true  },
+    { "hunyuanvideo", true,  true  }, { "cosmos",        true,  true  }, { "mochi",          true,  true  },
+    { "svd",          true,  true  },
+};
+
+static const sd_arch_info * sd_find_arch(const std::string & arch) {
+    const std::string a = sd_lower(arch);
+    for (const auto & info : SD_ARCHS) {
+        if (a == info.name) {
+            return &info;
+        }
+    }
+    return nullptr;
+}
+
+// the path of the model: a preset value may be quoted ("D:\\my models\\x.gguf"); --sd-model is the fallback
+static std::string sd_model_path(const common_params & params) {
+    std::string path = !params.model.path.empty() ? params.model.path : params.sd_model;
+    if (path.size() >= 2 && (path.front() == '"' || path.front() == '\'') && path.back() == path.front()) {
+        path = path.substr(1, path.size() - 2);
+    }
+    return path;
+}
+
+static bool sd_is_gguf(const std::string & path) {
+    return sd_ends_with(sd_lower(path), ".gguf");
+}
+
+// the file formats llama.cpp cannot load: only sd.cpp reads them
+static bool sd_is_checkpoint_file(const std::string & path) {
+    const std::string p = sd_lower(path);
+    return sd_ends_with(p, ".safetensors") || sd_ends_with(p, ".ckpt") || sd_ends_with(p, ".sft");
+}
+
+// the diffusion architecture of a GGUF file, null for a text model, a projector or an unreadable file
+static const sd_arch_info * sd_model_arch(const common_params & params) {
+    const std::string path = params.model.path.empty() ? std::string() : sd_model_path(params);
+    if (path.empty() || !sd_is_gguf(path)) {
+        return nullptr;
+    }
+    return sd_find_arch(common_get_gguf_info(path).arch);
+}
+
 bool server_sd_enabled(const common_params & params) {
-    return !params.sd_args.empty() || !params.sd_model.empty();
+    if (!params.sd_args.empty() || !params.sd_model.empty() || !params.sd_opts.empty()) {
+        return true;
+    }
+    // the weights themselves tell: a file that llama.cpp cannot load, or a diffusion GGUF
+    return (!params.model.path.empty() && sd_is_checkpoint_file(sd_model_path(params))) || sd_model_arch(params) != nullptr;
+}
+
+// model names that mean video when nothing else tells
+static bool sd_name_is_video(const std::string & path) {
+    const std::string p = sd_lower(path);
+    for (const char * k : { "wan", "ltx", "hunyuanvideo", "hunyuan_video", "hyvid", "cosmos", "mochi", "svd", "video", "vid_" }) {
+        if (p.find(k) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string server_sd_guess_type(const common_params & params) {
+    if (!params.sd_type.empty()) {
+        return params.sd_type;
+    }
+    if (sd_has_opt(params, "high-noise-diffusion-model") || sd_has_opt(params, "video-frames")) {
+        return "video";
+    }
+    if (const sd_arch_info * a = sd_model_arch(params)) {
+        return a->video ? "video" : "image";
+    }
+    for (const char * key : { "diffusion-model" }) {
+        for (const auto & kv : params.sd_opts) {
+            if (kv.first == key && sd_name_is_video(fs::path(kv.second).filename().string())) {
+                return "video";
+            }
+        }
+    }
+    return sd_name_is_video(fs::path(sd_model_path(params)).filename().string()) ? "video" : "image";
+}
+
+std::vector<std::string> server_sd_build_args(const common_params & params) {
+    std::vector<std::string> args;
+
+    // the model: a full checkpoint is -m, a standalone diffusion model --diffusion-model
+    const std::string model = sd_model_path(params);
+    if (!model.empty()) {
+        bool standalone = false;
+        if (params.model.path.empty()) {
+            standalone = false; // sd-model: always -m, as documented
+        } else if (sd_has_opt(params, "diffusion-model")) {
+            standalone = false; // the explicit diffusion model wins, model is the full checkpoint
+        } else {
+            for (const char * k : { "vae", "taesd", "tae", "clip_l", "clip_g", "clip_vision", "t5xxl", "llm", "llm_vision" }) {
+                standalone = standalone || sd_has_opt(params, k);
+            }
+            if (const sd_arch_info * a = sd_model_arch(params)) {
+                standalone = standalone || a->standalone;
+            }
+        }
+        args.push_back(standalone ? "--diffusion-model" : "-m");
+        args.push_back(model);
+    }
+
+    if (params.cpuparams.n_threads > 0 && params.cpuparams.n_threads != common_cpu_get_num_math()) {
+        args.push_back("-t");
+        args.push_back(std::to_string(params.cpuparams.n_threads));
+    }
+    if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED || params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+        args.push_back("--flash-attn");
+        args.push_back(params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED ? "on" : "off");
+    }
+
+    for (const auto & [name, value] : params.sd_opts) {
+        args.push_back("--" + name);
+        if (!value.empty()) {
+            args.push_back(value);
+        }
+    }
+
+    const std::vector<std::string> extra = server_sd_split_args(params.sd_args);
+    args.insert(args.end(), extra.begin(), extra.end());
+    return args;
 }
 
 std::vector<std::string> server_sd_split_args(const std::string & str) {
@@ -370,7 +531,7 @@ public:
     sd_bridge(const common_params & params, server_role & role, std::string alias, std::string exe)
             : params(params), role(role), alias(std::move(alias)), exe(std::move(exe)) {
         managed = role.is_managed_by_router();
-        sd_args = server_sd_split_args(params.sd_args);
+        sd_args = server_sd_build_args(params);
         last_activity = now_ms();
     }
 
@@ -380,6 +541,20 @@ public:
     const std::string     exe;
     bool                  managed = false;
     std::vector<std::string> sd_args;
+
+    // image or video: --sd-type, else what sd-server supports, else the guess made from the model
+    std::string media_type() {
+        if (!params.sd_type.empty()) {
+            return params.sd_type;
+        }
+        std::lock_guard<std::mutex> lk(mtx);
+        const bool img = std::find(supported_modes.begin(), supported_modes.end(), "img_gen") != supported_modes.end();
+        const bool vid = std::find(supported_modes.begin(), supported_modes.end(), "vid_gen") != supported_modes.end();
+        if (vid != img) {
+            return vid ? "video" : "image";
+        }
+        return server_sd_guess_type(params);
+    }
 
     //
     // lifecycle
@@ -662,6 +837,7 @@ private:
     int64_t                 last_activity = 0;
     std::map<std::string, video_job> jobs;
     std::vector<std::string> vid_formats;
+    std::vector<std::string> supported_modes; // img_gen / vid_gen, from the capabilities of sd-server
     bool                    busy_reported = false;
 
     void notify(const std::string & st, const json & payload) {
@@ -721,10 +897,6 @@ private:
             throw std::runtime_error("failed to get a port number for sd-server");
         }
         std::vector<std::string> args = { exe, "--listen-ip", "127.0.0.1", "--listen-port", std::to_string(out_port) };
-        if (!params.sd_model.empty()) {
-            args.push_back("-m");
-            args.push_back(params.sd_model);
-        }
         args.insert(args.end(), sd_args.begin(), sd_args.end());
 
         SRV_INF("spawning sd-server for model name=%s on port %d\n", alias.c_str(), out_port);
@@ -766,6 +938,7 @@ private:
 
     void fetch_capabilities(int sd_port) {
         std::vector<std::string> formats;
+        std::vector<std::string> modes;
         const sd_reply r = sd_call(sd_port, "GET", "/sdcpp/v1/capabilities", "", 10);
         const json caps = json::parse_no_throw(r.body);
         if (caps.is_object()) {
@@ -778,12 +951,20 @@ private:
                     }
                 }
             };
+            if (caps.contains("supported_modes") && caps.at("supported_modes").is_array()) {
+                for (const auto & m : caps.at("supported_modes")) {
+                    if (m.is_string()) {
+                        modes.push_back(m.get<std::string>());
+                    }
+                }
+            }
             if (caps.contains("output_formats_by_mode") && caps.at("output_formats_by_mode").is_object()) {
                 read(json_value(caps.at("output_formats_by_mode"), "vid_gen", json::array()));
             }
         }
         std::lock_guard<std::mutex> lk(mtx);
         vid_formats = std::move(formats);
+        supported_modes = std::move(modes);
     }
 
     void tick() {
@@ -1166,11 +1347,7 @@ int server_run_sd(
         const std::function<server_http_context::handler_t(server_http_context::handler_t)> & wrap,
         const std::function<void(std::function<void(int)>)> & set_shutdown_handler) {
     if (!server_sd_enabled(params)) {
-        SRV_ERR("%s", "the model has neither --sd-args nor --sd-model\n");
-        return 1;
-    }
-    if (params.sd_type != "image" && params.sd_type != "video") {
-        SRV_ERR("invalid --sd-type '%s'\n", params.sd_type.c_str());
+        SRV_ERR("%s", "the model has no stable-diffusion.cpp option (sd-args, sd-model, vae, clip_l, ...) and no diffusion model file\n");
         return 1;
     }
     const std::string exe = server_sd_find_server(params);
@@ -1179,7 +1356,14 @@ int server_run_sd(
         return 1;
     }
     const std::string alias = server_get_model_name(params);
-    const json architecture = server_sd_architecture(params.sd_type);
+    // the guess until sd-server reports what it supports
+    std::string sd_type = server_sd_guess_type(params);
+    json architecture = server_sd_architecture(sd_type);
+    std::mutex arch_mtx;
+    const auto get_arch = [&]() {
+        std::lock_guard<std::mutex> lk(arch_mtx);
+        return architecture;
+    };
 
     std::unique_ptr<sd_bridge> bridge;
     try {
@@ -1216,9 +1400,9 @@ int server_run_sd(
         return make_res(200, {
             {"role",         "sd"},
             {"model_alias",  alias},
-            {"model_path",   params.sd_model},
+            {"model_path",   sd_model_path(params)},
             {"modalities",   {{"vision", true}, {"video", false}, {"audio", false}}},
-            {"architecture", architecture},
+            {"architecture", get_arch()},
             {"is_sleeping",  b.is_sleeping()},
             {"build_info",   std::string(llama_build_info())},
         });
@@ -1231,7 +1415,7 @@ int server_run_sd(
                 {"object",       "model"},
                 {"owned_by",     "llamacpp"},
                 {"created",      unix_s()},
-                {"architecture", architecture},
+                {"architecture", get_arch()},
             }})},
         });
     });
@@ -1284,17 +1468,23 @@ int server_run_sd(
         ctx_http.join();
         return 1;
     }
+    {
+        // sd-server is up: it knows whether the model makes images or videos
+        sd_type = b.media_type();
+        std::lock_guard<std::mutex> lk(arch_mtx);
+        architecture = server_sd_architecture(sd_type);
+    }
     ctx_http.is_ready.store(true);
 
     if (role.is_managed_by_router()) {
         role.notify_to_router(server_state_to_str(SERVER_STATE_READY), {
             {"id",           alias},
             {"object",       "model"},
-            {"architecture", architecture},
-            {"meta",         {{"sd_type", params.sd_type}}},
+            {"architecture", get_arch()},
+            {"meta",         {{"sd_type", sd_type}}},
         });
     }
-    SRV_INF("model name=%s ready (%s generation)\n", alias.c_str(), params.sd_type.c_str());
+    SRV_INF("model name=%s ready (%s generation)\n", alias.c_str(), sd_type.c_str());
 
     std::thread idle_thread([&]() { b.run_idle_loop(); });
 

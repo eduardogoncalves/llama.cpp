@@ -10,13 +10,22 @@
 
 // Image and video generation through stable-diffusion.cpp.
 //
-// A router model with --sd-args / --sd-model is an "sd model". Its child process (role SERVER_ROLE_SD)
+// A router model with an sd option (sd-args, sd-model, vae, clip_l, ...) or a diffusion model file is an "sd model". Its child process (role SERVER_ROLE_SD)
 // is a thin bridge: it runs an sd-server as a grandchild on a private port, serves the OpenAI-style
 // image and video API on the port the router gave it, and kills the grandchild when it goes idle
 // (--sleep-idle-seconds) or when the router asks it to exit.
 
-// true if the options make this model an sd model
+// true if the options make this model an sd model: any stable-diffusion.cpp option (sd-args, sd-model, vae,
+// clip_l, ...), a checkpoint file (.safetensors, .ckpt, .sft) or a GGUF with a diffusion architecture as `model`
 bool server_sd_enabled(const common_params & params);
+
+// "image" or "video": --sd-type, else guessed offline from the options and from the architecture / name of the
+// model; the sd child corrects it from the capabilities of sd-server once that runs
+std::string server_sd_guess_type(const common_params & params);
+
+// the arguments of sd-server for the model, without the executable and the listen address: `model` becomes -m or
+// --diffusion-model, then threads, flash-attn, the sd options in order and the tokens of --sd-args last
+std::vector<std::string> server_sd_build_args(const common_params & params);
 
 // split a command line like a shell would, minus the escapes: whitespace separates, "double" or 'single'
 // quotes group, a backslash is a plain character (Windows paths)
