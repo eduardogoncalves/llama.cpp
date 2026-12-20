@@ -5,6 +5,7 @@
 #include "server-http.h"
 
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -24,16 +25,27 @@ bool server_sd_enabled(const common_params & params);
 std::string server_sd_guess_type(const common_params & params);
 
 // the arguments of sd-server for the model, without the executable and the listen address: `model` becomes -m or
-// --diffusion-model, then threads, flash-attn, the sd options in order and the tokens of --sd-args last
-std::vector<std::string> server_sd_build_args(const common_params & params);
+// --diffusion-model, then threads, flash-attn, the sd options in order and the tokens of --sd-args last.
+// accepted: the flags the sd-server in use lists in its --help; a generated option it does not list is left out
+// and its flag is appended to `dropped`. The tokens of --sd-args are never touched.
+std::vector<std::string> server_sd_build_args(const common_params & params,
+                                              const std::set<std::string> * accepted = nullptr,
+                                              std::vector<std::string> * dropped = nullptr);
 
 // split a command line like a shell would, minus the escapes: whitespace separates, "double" or 'single'
 // quotes group, a backslash is a plain character (Windows paths)
 std::vector<std::string> server_sd_split_args(const std::string & str);
 
-// the sd-server executable: --sd-server, else the first of sd-server, sd-server-unsloth, sd-server-leejet
-// next to the running binary; returns an empty string when none exists
-std::string server_sd_find_server(const common_params & params);
+// an sd-server executable that can serve the model; name is the fork ("unsloth", "leejet") or "custom"
+struct server_sd_candidate {
+    std::string name;
+    std::string exe;
+};
+
+// the sd-servers to try, in order: --sd-server alone when given; else sd-server-unsloth and sd-server-leejet next
+// to the running binary, the fork that supports the model family first (see docs/sd-image-video.md); else a plain
+// sd-server next to it. Empty when none exists.
+std::vector<server_sd_candidate> server_sd_find_servers(const common_params & params);
 
 // ids of the video objects carry the model they belong to, so the router can route GET /v1/videos/{id}
 // that has no model field: "video_<hex(model name)>_<job id of sd-server>"

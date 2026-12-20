@@ -2171,7 +2171,7 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             proxy_path,
             child_request_headers(req.headers),
             req.body,
-            req.files,
+            req.files_all,
             // a detached request belongs to a replay session
             detached
                 ? std::function<bool()>([]() { return false; })
@@ -3018,7 +3018,7 @@ void server_models_routes::init_routes() {
                 child_path,
                 child_request_headers(req.headers),
                 req.body,
-                req.files,
+                req.files_all,
                 req.should_stop,
                 params.timeout_read,
                 params.timeout_write);
@@ -3162,7 +3162,7 @@ static std::string generate_multipart_boundary() {
 
 static std::string build_multipart_body(
         const json & form_fields,
-        const std::map<std::string, uploaded_file> & files,
+        const std::vector<std::pair<std::string, uploaded_file>> & files,
         const std::string & boundary) {
     static auto sanitize_field = [](const std::string & text) {
         std::string result;
@@ -3228,7 +3228,7 @@ server_http_proxy::server_http_proxy(
         const std::string & path,
         const std::map<std::string, std::string> & headers,
         const std::string & body,
-        const std::map<std::string, uploaded_file> & files,
+        const std::vector<std::pair<std::string, uploaded_file>> & files,
         const std::function<bool()> should_stop,
         int32_t timeout_read,
         int32_t timeout_write,

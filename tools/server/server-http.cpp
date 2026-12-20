@@ -825,6 +825,7 @@ void server_http_context::get(const std::string & path, const server_http_contex
             build_query_string(req),
             req.body,
             {},
+            {},
             req.is_connection_closed
         });
         server_http_res_ptr response = handler(*request);
@@ -841,6 +842,7 @@ void server_http_context::post(const std::string & path, const server_http_conte
     auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
         std::string body = req.body;
         std::map<std::string, uploaded_file> files;
+        std::vector<std::pair<std::string, uploaded_file>> files_all;
 
         if (req.is_multipart_form_data()) {
             // translate text fields to a JSON object and use it as the body
@@ -861,11 +863,13 @@ void server_http_context::post(const std::string & path, const server_http_conte
 
             // populate files from multipart form
             for (const auto & [key, file] : req.form.files) {
-                files[key] = uploaded_file{
+                uploaded_file uf{
                     raw_buffer(file.content.begin(), file.content.end()),
                     file.filename,
                     file.content_type,
                 };
+                files_all.emplace_back(key, uf);
+                files.emplace(key, std::move(uf)); // the first part of a name wins
             }
         }
 
@@ -876,6 +880,7 @@ void server_http_context::post(const std::string & path, const server_http_conte
             build_query_string(req),
             body,
             std::move(files),
+            std::move(files_all),
             req.is_connection_closed
         });
         server_http_res_ptr response = handler(*request);
@@ -928,6 +933,7 @@ void server_http_context::ws(const std::string & path, const server_http_context
             build_query_string(req),
             req.body,
             {},
+            {},
             should_stop
         };
         handler(request, conn);
@@ -946,6 +952,7 @@ void server_http_context::del(const std::string & path, const server_http_contex
             req.path,
             build_query_string(req),
             req.body,
+            {},
             {},
             req.is_connection_closed
         });
@@ -1105,6 +1112,7 @@ void server_http_context::register_gcp_compat() const {
                         path_prefix + dispatch_path,
                         req.query_string,
                         payload.dump(),
+                        {},
                         {},
                         req.should_stop,
                     };

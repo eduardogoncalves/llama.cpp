@@ -52,7 +52,8 @@ struct server_http_req {
     std::string path;
     std::string query_string; // query parameters string (e.g. "action=save")
     std::string body;
-    std::map<std::string, uploaded_file> files; // used for file uploads (form data)
+    std::map<std::string, uploaded_file> files; // used for file uploads (form data), the first part of each name
+    std::vector<std::pair<std::string, uploaded_file>> files_all; // every file part, in order (repeated names kept)
     const std::function<bool()> & should_stop;
 
     std::string get_param(const std::string & key, const std::string & def = "") const {

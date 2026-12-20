@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 
 namespace fs = std::filesystem;
@@ -152,8 +153,21 @@ std::string server_sd_guess_type(const common_params & params) {
     return sd_name_is_video(fs::path(sd_model_path(params)).filename().string()) ? "video" : "image";
 }
 
-std::vector<std::string> server_sd_build_args(const common_params & params) {
+std::vector<std::string> server_sd_build_args(const common_params & params, const std::set<std::string> * accepted, std::vector<std::string> * dropped) {
     std::vector<std::string> args;
+    // a generated option the sd-server in use does not list is left out
+    auto add = [&](const std::string & flag, const std::string & value, bool has_value) {
+        if (accepted && !accepted->count(flag)) {
+            if (dropped) {
+                dropped->push_back(flag);
+            }
+            return;
+        }
+        args.push_back(flag);
+        if (has_value) {
+            args.push_back(value);
+        }
+    };
 
     // the model: a full checkpoint is -m, a standalone diffusion model --diffusion-model
     const std::string model = sd_model_path(params);
@@ -171,24 +185,18 @@ std::vector<std::string> server_sd_build_args(const common_params & params) {
                 standalone = standalone || a->standalone;
             }
         }
-        args.push_back(standalone ? "--diffusion-model" : "-m");
-        args.push_back(model);
+        add(standalone ? "--diffusion-model" : "-m", model, true);
     }
 
     if (params.cpuparams.n_threads > 0 && params.cpuparams.n_threads != common_cpu_get_num_math()) {
-        args.push_back("-t");
-        args.push_back(std::to_string(params.cpuparams.n_threads));
+        add("-t", std::to_string(params.cpuparams.n_threads), true);
     }
     if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED || params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
-        args.push_back("--flash-attn");
-        args.push_back(params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED ? "on" : "off");
+        add("--flash-attn", params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED ? "on" : "off", true);
     }
 
     for (const auto & [name, value] : params.sd_opts) {
-        args.push_back("--" + name);
-        if (!value.empty()) {
-            args.push_back(value);
-        }
+        add("--" + name, value, !value.empty());
     }
 
     const std::vector<std::string> extra = server_sd_split_args(params.sd_args);
@@ -231,27 +239,76 @@ std::vector<std::string> server_sd_split_args(const std::string & str) {
     return out;
 }
 
-std::string server_sd_find_server(const common_params & params) {
+// the family of the model tells which fork can load it: the lower case names of the model files and the
+// architecture of the GGUF
+static std::string sd_family_hint(const common_params & params) {
+    std::string h = sd_lower(fs::path(sd_model_path(params)).filename().string());
+    if (const sd_arch_info * a = sd_model_arch(params)) {
+        h += " " + std::string(a->name);
+    }
+    for (const auto & kv : params.sd_opts) {
+        if (kv.first == "diffusion-model" || kv.first == "high-noise-diffusion-model" || kv.first == "llm" || kv.first == "model") {
+            h += " " + sd_lower(fs::path(kv.second).filename().string());
+        }
+    }
+    return h;
+}
+
+// families that only leejet/stable-diffusion.cpp has (unsloth first for the others: --max-vram, layer split)
+static bool sd_family_leejet_only(const std::string & hint) {
+    for (const char * k : { "nucleus", "seedvr", "relay_vsr", "relayvsr", "relay-vsr", "kandinsky" }) {
+        if (hint.find(k) != std::string::npos) {
+            return true;
+        }
+    }
+    if (hint.find("ideogram") != std::string::npos) {
+        for (const char * k : { "4.6", "4_6", "4-6", "46" }) {
+            if (hint.find(k) != std::string::npos) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::vector<server_sd_candidate> server_sd_find_servers(const common_params & params) {
     if (!params.sd_server.empty()) {
-        return params.sd_server;
+        return { { "custom", params.sd_server } };
     }
 #ifdef _WIN32
     static const char * ext = ".exe";
 #else
     static const char * ext = "";
 #endif
+    std::vector<server_sd_candidate> out;
     try {
         const fs::path dir = get_server_exec_path().parent_path();
-        for (const char * name : { "sd-server", "sd-server-unsloth", "sd-server-leejet" }) {
+        auto find = [&](const char * name) {
             const fs::path p = dir / (std::string(name) + ext);
-            if (fs::exists(p)) {
-                return p.string();
+            return fs::exists(p) ? p.string() : std::string();
+        };
+        const std::string unsloth = find("sd-server-unsloth");
+        const std::string leejet  = find("sd-server-leejet");
+        if (!unsloth.empty()) {
+            out.push_back({ "unsloth", unsloth });
+        }
+        if (!leejet.empty()) {
+            if (out.empty() || !sd_family_leejet_only(sd_family_hint(params))) {
+                out.push_back({ "leejet", leejet });
+            } else {
+                out.insert(out.begin(), { "leejet", leejet });
+            }
+        }
+        if (out.empty()) {
+            const std::string plain = find("sd-server");
+            if (!plain.empty()) {
+                out.push_back({ "sd-server", plain });
             }
         }
     } catch (const std::exception & e) {
         SRV_WRN("failed to look for sd-server next to llama-server: %s\n", e.what());
     }
-    return "";
+    return out;
 }
 
 static std::string hex_encode(const std::string & s) {
@@ -528,19 +585,25 @@ struct video_job {
 
 class sd_bridge {
 public:
-    sd_bridge(const common_params & params, server_role & role, std::string alias, std::string exe)
-            : params(params), role(role), alias(std::move(alias)), exe(std::move(exe)) {
+    sd_bridge(const common_params & params, server_role & role, std::string alias, std::vector<server_sd_candidate> candidates)
+            : params(params), role(role), alias(std::move(alias)), candidates(std::move(candidates)) {
         managed = role.is_managed_by_router();
-        sd_args = server_sd_build_args(params);
+        server_sd_build_args(params); // throws on a bad --sd-args
         last_activity = now_ms();
     }
 
     const common_params & params;
     server_role         & role;
     const std::string     alias;
-    const std::string     exe;
+    // the sd-servers to try; a single one is used as it is (no --help probe, no flag filtering)
+    const std::vector<server_sd_candidate> candidates;
     bool                  managed = false;
-    std::vector<std::string> sd_args;
+
+    // the fork that loaded the model, empty until it did
+    std::string backend() {
+        std::lock_guard<std::mutex> lk(mtx);
+        return backend_name;
+    }
 
     // image or video: --sd-type, else what sd-server supports, else the guess made from the model
     std::string media_type() {
@@ -590,9 +653,7 @@ public:
             int new_port = 0;
             std::string error;
             try {
-                p = spawn(new_port);
-                wait_ready(*p, new_port);
-                fetch_capabilities(new_port);
+                p = start(new_port);
             } catch (const std::exception & e) {
                 error = e.what();
                 p.reset();
@@ -839,6 +900,9 @@ private:
     std::vector<std::string> vid_formats;
     std::vector<std::string> supported_modes; // img_gen / vid_gen, from the capabilities of sd-server
     bool                    busy_reported = false;
+    int                     chosen = -1;     // index of the candidate that loaded the model
+    std::string             backend_name;
+    std::map<std::string, std::set<std::string>> help_cache; // by executable; only the thread that starts touches it
 
     void notify(const std::string & st, const json & payload) {
         if (managed) {
@@ -888,24 +952,145 @@ private:
         notify("busy", {{"busy", busy}});
     }
 
-    std::shared_ptr<sd_proc> spawn(int & out_port) {
-        if (exe.empty()) {
+    // sd-server did not come up: it exited (the model family is unknown to it, ...) or could not run at all
+    struct start_failure : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+
+    // the flags an sd-server lists in its --help, probed once per bridge; empty when it did not answer
+    const std::set<std::string> & help_flags(const server_sd_candidate & c) {
+        auto it = help_cache.find(c.exe);
+        if (it != help_cache.end()) {
+            return it->second;
+        }
+        std::set<std::string> flags;
+        sd_proc p;
+        if (p.sp.sproc.create({ c.exe, "--help" }, subprocess_option_no_window | subprocess_option_inherit_environment)) {
+            std::string text;
+            char chunk[4096];
+            const int64_t deadline = now_ms() + 10000;
+            while (now_ms() < deadline) {
+                bool any = false;
+                for (int i = 0; i < SERVER_SUBPROC_STREAMS; i++) {
+                    int n;
+                    while ((n = p.sp.read_output((server_subproc_stream) i, chunk, sizeof(chunk))) > 0) {
+                        text.append(chunk, (size_t) n);
+                        any = true;
+                    }
+                }
+                if (p.sp.output_closed()) {
+                    break;
+                }
+                if (!any) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+            // "  -m, --model <string>  ...": the flags open the line
+            size_t pos = 0;
+            while (pos < text.size()) {
+                size_t nl = text.find('\n', pos);
+                if (nl == std::string::npos) {
+                    nl = text.size();
+                }
+                size_t i = pos;
+                while (i < nl && (text[i] == ' ' || text[i] == '\t')) {
+                    i++;
+                }
+                while (i < nl && text[i] == '-') {
+                    size_t j = i;
+                    while (j < nl && text[j] != ' ' && text[j] != ',' && text[j] != '\t' && text[j] != '\r') {
+                        j++;
+                    }
+                    flags.insert(text.substr(i, j - i));
+                    while (j < nl && (text[j] == ',' || text[j] == ' ')) {
+                        j++;
+                    }
+                    i = j;
+                }
+                pos = nl + 1;
+            }
+        }
+        if (flags.empty()) {
+            SRV_WRN("could not read the options of %s, none are filtered\n", c.exe.c_str());
+        }
+        return help_cache.emplace(c.exe, std::move(flags)).first->second;
+    }
+
+    // start the sd-server that serves the model: the fork that loaded it before, else the candidates in order until
+    // one gets ready. Only one thread starts at a time (state STARTING).
+    std::shared_ptr<sd_proc> start(int & out_port) {
+        if (candidates.empty()) {
             throw std::runtime_error("sd-server executable not found, use --sd-server or put it next to llama-server");
         }
+        std::vector<size_t> order;
+        if (chosen >= 0) {
+            order.push_back((size_t) chosen);
+        } else {
+            for (size_t i = 0; i < candidates.size(); i++) {
+                order.push_back(i);
+            }
+        }
+        std::string errors;
+        for (size_t i = 0; i < order.size(); i++) {
+            const server_sd_candidate & c = candidates[order[i]];
+            try {
+                auto p = spawn(c, out_port);
+                try {
+                    wait_ready(*p, out_port);
+                } catch (...) {
+                    p->kill();
+                    throw;
+                }
+                fetch_capabilities(out_port);
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    chosen       = (int) order[i];
+                    backend_name = c.name;
+                }
+                SRV_INF("model name=%s is served by %s (%s)\n", alias.c_str(), c.name.c_str(), c.exe.c_str());
+                return p;
+            } catch (const start_failure & e) {
+                if (order.size() == 1) {
+                    throw std::runtime_error(e.what());
+                }
+                SRV_WRN("%s failed to load model name=%s: %s\n", c.name.c_str(), alias.c_str(), e.what());
+                std::string why = e.what();
+                while (!why.empty() && (why.back() == '\n' || why.back() == '\r')) {
+                    why.pop_back();
+                }
+                errors += "\n- " + c.name + " (" + c.exe + "): " + why;
+            }
+        }
+        throw std::runtime_error("none of the stable-diffusion.cpp servers could load the model:" + errors);
+    }
+
+    std::shared_ptr<sd_proc> spawn(const server_sd_candidate & c, int & out_port) {
         out_port = common_http_get_free_port();
         if (out_port <= 0) {
             throw std::runtime_error("failed to get a port number for sd-server");
         }
-        std::vector<std::string> args = { exe, "--listen-ip", "127.0.0.1", "--listen-port", std::to_string(out_port) };
+        // a single sd-server (--sd-server) is not second-guessed
+        std::vector<std::string> sd_args;
+        if (candidates.size() > 1 || c.name != "custom") {
+            const std::set<std::string> & flags = help_flags(c);
+            std::vector<std::string> dropped;
+            sd_args = server_sd_build_args(params, flags.empty() ? nullptr : &flags, &dropped);
+            for (const auto & f : dropped) {
+                SRV_WRN("option %s not supported by %s, ignored\n", f.c_str(), fs::path(c.exe).filename().string().c_str());
+            }
+        } else {
+            sd_args = server_sd_build_args(params);
+        }
+        std::vector<std::string> args = { c.exe, "--listen-ip", "127.0.0.1", "--listen-port", std::to_string(out_port) };
         args.insert(args.end(), sd_args.begin(), sd_args.end());
 
-        SRV_INF("spawning sd-server for model name=%s on port %d\n", alias.c_str(), out_port);
+        SRV_INF("spawning %s for model name=%s on port %d\n", fs::path(c.exe).filename().string().c_str(), alias.c_str(), out_port);
         for (const auto & a : args) {
             SRV_INF("  %s\n", a.c_str());
         }
         auto p = std::make_shared<sd_proc>();
         if (!p->sp.sproc.create(args, subprocess_option_no_window | subprocess_option_inherit_environment)) {
-            throw std::runtime_error("failed to spawn sd-server: " + exe);
+            throw start_failure("failed to spawn sd-server: " + c.exe);
         }
         p->start_log_thread();
         return p;
@@ -924,7 +1109,7 @@ private:
             if (!p.sp.is_alive()) {
                 // let the log thread read the last words
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                throw std::runtime_error("sd-server exited while starting:\n" + p.tail_str());
+                throw start_failure("sd-server exited while starting:\n" + p.tail_str());
             }
             if (sd_call(sd_port, "GET", "/sdcpp/v1/capabilities", "", 2).status == 200) {
                 return;
@@ -1052,11 +1237,12 @@ struct lease_guard {
 };
 
 // forward a request to sd-server as it is, the proxy keeps the lease until the response is done
-server_http_res_ptr forward_to_sd(sd_bridge & b, const server_http_req & req, const std::string & path, const std::string & body, int32_t timeout_s) {
+server_http_res_ptr forward_to_sd(sd_bridge & b, const server_http_req & req, const std::string & path, const std::string & body, int32_t timeout_s,
+                                  const std::vector<std::pair<std::string, uploaded_file>> & files) {
     lease_guard lease(b);
     std::map<std::string, std::string> headers = {{"Content-Type", "application/json"}};
     auto proxy = std::make_unique<server_http_proxy>(
-        "POST", "http", "127.0.0.1", lease.port, path, headers, body, req.files,
+        "POST", "http", "127.0.0.1", lease.port, path, headers, body, files,
         req.should_stop, timeout_s, timeout_s);
     proxy->cleanup = [&b]() { b.release(); };
     lease.detach();
@@ -1087,6 +1273,64 @@ server_http_res_ptr handle_images(sd_bridge & b, const server_http_req & req, co
         return make_err(400, "response_format '" + fmt + "' is not supported, images are returned as b64_json");
     }
     body.erase("response_format");
+
+    // every uploaded part is forwarded in order (several image[] are several reference images)
+    std::vector<std::pair<std::string, uploaded_file>> files = req.files_all;
+    if (files.empty() && path == "/v1/images/edits") {
+        // the JSON form of an edit: images: [{image_url}] and mask: {image_url} become the multipart form sd-server reads
+        auto data_of = [](const json & v, const char * what) {
+            std::string url;
+            if (v.is_string()) {
+                url = v.get<std::string>();
+            } else if (v.is_object() && v.contains("image_url") && v.at("image_url").is_string()) {
+                url = v.at("image_url").get<std::string>();
+            } else if (v.is_object() && v.contains("image_url") && v.at("image_url").is_object() && v.at("image_url").contains("url")) {
+                url = json_value(v.at("image_url"), "url", std::string());
+            }
+            if (url.compare(0, 5, "data:") == 0) {
+                const size_t comma = url.find(',');
+                if (comma == std::string::npos) {
+                    url.clear();
+                } else {
+                    url = url.substr(comma + 1);
+                }
+            } else if (url.compare(0, 4, "http") == 0) {
+                url.clear(); // sd-server has no way to fetch it, and neither does this bridge
+            }
+            if (url.empty()) {
+                throw std::invalid_argument(std::string("'") + what + "' must be a base64 or data URL image");
+            }
+            const std::string raw = base64::decode(url);
+            return uploaded_file{ raw_buffer(raw.begin(), raw.end()), "image.png", "image/png" };
+        };
+        for (const char * key : { "images", "image" }) {
+            if (!body.contains(key)) {
+                continue;
+            }
+            const json arr = body.at(key).is_array() ? body.at(key) : json::array({ body.at(key) });
+            for (const auto & item : arr) {
+                files.emplace_back("image[]", data_of(item, key));
+            }
+            body.erase(key);
+        }
+        if (body.contains("mask")) {
+            files.emplace_back("mask", data_of(body.at("mask"), "mask"));
+            body.erase("mask");
+        }
+        if (!files.empty()) {
+            // the proxy writes the other fields as form fields, which are strings
+            std::vector<std::string> keys;
+            for (const auto & [k, v] : body.items()) {
+                if (!v.is_string()) {
+                    keys.push_back(k);
+                }
+            }
+            for (const auto & k : keys) {
+                body[k] = body.at(k).dump();
+            }
+        }
+    }
+
     // sd-server takes its native options in a tag of the prompt
     if (body.contains("extra_body")) {
         const json extra = parse_json_field(body.at("extra_body"));
@@ -1096,7 +1340,7 @@ server_http_res_ptr handle_images(sd_bridge & b, const server_http_req & req, co
         }
         body["prompt"] = json_value(body, "prompt", std::string()) + "<sd_cpp_extra_args>" + extra.dump() + "</sd_cpp_extra_args>";
     }
-    return forward_to_sd(b, req, path, body.dump(), b.params.timeout_read);
+    return forward_to_sd(b, req, path, body.dump(), b.params.timeout_read, files);
 }
 
 // POST /v1/videos: the OpenAI video object on top of the async vid_gen of sd-server
@@ -1350,8 +1594,8 @@ int server_run_sd(
         SRV_ERR("%s", "the model has no stable-diffusion.cpp option (sd-args, sd-model, vae, clip_l, ...) and no diffusion model file\n");
         return 1;
     }
-    const std::string exe = server_sd_find_server(params);
-    if (exe.empty()) {
+    std::vector<server_sd_candidate> candidates = server_sd_find_servers(params);
+    if (candidates.empty()) {
         SRV_ERR("%s", "sd-server executable not found, use --sd-server or put it next to llama-server\n");
         return 1;
     }
@@ -1367,7 +1611,7 @@ int server_run_sd(
 
     std::unique_ptr<sd_bridge> bridge;
     try {
-        bridge = std::make_unique<sd_bridge>(params, role, alias, exe);
+        bridge = std::make_unique<sd_bridge>(params, role, alias, std::move(candidates));
     } catch (const std::exception & e) {
         SRV_ERR("invalid sd options: %s\n", e.what());
         return 1;
@@ -1481,10 +1725,10 @@ int server_run_sd(
             {"id",           alias},
             {"object",       "model"},
             {"architecture", get_arch()},
-            {"meta",         {{"sd_type", sd_type}}},
+            {"meta",         {{"sd_type", sd_type}, {"sd_backend", b.backend()}}},
         });
     }
-    SRV_INF("model name=%s ready (%s generation)\n", alias.c_str(), sd_type.c_str());
+    SRV_INF("model name=%s ready (%s generation, %s)\n", alias.c_str(), sd_type.c_str(), b.backend().c_str());
 
     std::thread idle_thread([&]() { b.run_idle_loop(); });
 
