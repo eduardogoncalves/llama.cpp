@@ -163,7 +163,7 @@ curl http://localhost:8080/v1/images/edits \
 curl http://localhost:8080/v1/videos -H 'Content-Type: application/json' \
   -d '{"model":"wan22-ti2v-5b","prompt":"a cat walking","size":"832x480","seconds":"4"}'
 curl http://localhost:8080/v1/videos/<id>
-curl http://localhost:8080/v1/videos/<id>/content -o out.mp4
+curl http://localhost:8080/v1/videos/<id>/content -o out.webm
 curl -X DELETE http://localhost:8080/v1/videos/<id>
 
 # voices of a TTS model
@@ -171,6 +171,9 @@ curl "http://localhost:8080/v1/audio/voices?model=kokoro"
 ```
 
 ## Limitations
+
+* sd-server has no MP4 encoder: `/v1/videos` returns WebM (built with `SD_WEBM=ON`, the
+  default in `tools/sd`), else animated WebP, else AVI. Ask for one with `"output_format"`.
 
 * With `--models-max 1` the text, TTS, image and video models evict each other;
   switching costs a model (re)load.
