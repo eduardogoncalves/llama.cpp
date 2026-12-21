@@ -284,6 +284,8 @@ curl http://localhost:8080/v1/images/generations -H 'Content-Type: application/j
   "response_format": "url", "async": true }'
 ```
 
+> `sampler_name` and `scheduler` take the sd.cpp names (`euler`, `euler_a`, `dpm++2m`, `dpm++2m_sde`, `karras`, ...). A1111 / ComfyUI spellings such as `dpmpp_2m`, `DPM++ 2M`, `euler_ancestral` or `Euler a` are mapped to them; an unknown name is a 400 error (sd-server would silently fall back to the model's default sampler).
+
 ## Image links (`response_format: "url"`)
 
 `/v1/images/generations` and `/v1/images/edits` accept `"response_format": "url"` (OpenAI standard) next to the

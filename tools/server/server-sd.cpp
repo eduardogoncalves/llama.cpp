@@ -648,6 +648,66 @@ void merge_json(json & dst, const json & src) {
     }
 }
 
+// sd-server silently ignores a sampler or scheduler name it does not know, so a request asking for
+// "dpmpp_2m" (A1111 / ComfyUI spelling) would run with the model's default sampler: map the common
+// spellings to the sd.cpp names (src/stable-diffusion.cpp) and refuse the rest
+static const char * const SD_SAMPLE_METHODS[] = {
+    "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2", "ipndm", "ipndm_v", "lcm",
+    "ddim_trailing", "tcd", "res_multistep", "res_2s", "er_sde", "euler_cfg_pp", "euler_a_cfg_pp",
+    "euler_ge", "dpm++2m_sde", "dpm++2m_sde_bt", "lms",
+};
+static const char * const SD_SCHEDULERS[] = {
+    "discrete", "karras", "exponential", "ays", "gits", "sgm_uniform", "simple", "smoothstep",
+    "kl_optimal", "lcm", "bong_tangent", "ltx2", "logit_normal", "flux2", "flux", "beta", "llada_image",
+};
+
+template <size_t N>
+static std::string sd_known_name(const char * const (&names)[N], const std::string & name, const char * field) {
+    for (const char * n : names) {
+        if (name == n) {
+            return name;
+        }
+    }
+    std::string list;
+    for (const char * n : names) {
+        list += list.empty() ? "" : ", ";
+        list += n;
+    }
+    throw std::invalid_argument(std::string("unknown '") + field + "' value '" + name + "', expected one of: " + list);
+}
+
+static std::string sd_sample_method_name(std::string name) {
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    // "Euler a" / "DPM++ 2S a" (A1111 labels)
+    if (name.size() > 2 && name.compare(name.size() - 2, 2, " a") == 0) {
+        name.replace(name.size() - 2, 2, "_a");
+    }
+    name.erase(std::remove(name.begin(), name.end(), ' '), name.end());
+    auto replace_all = [&](const std::string & from, const std::string & to) {
+        for (size_t pos = 0; (pos = name.find(from, pos)) != std::string::npos; pos += to.size()) {
+            name.replace(pos, from.size(), to);
+        }
+    };
+    replace_all("dpmpp_", "dpm++");   // ComfyUI: dpmpp_2m, dpmpp_2m_sde, dpmpp_2s_ancestral
+    replace_all("dpmpp", "dpm++");
+    replace_all("_ancestral", "_a");  // ComfyUI: euler_ancestral
+    if (name == "dpm_2") {
+        name = "dpm2";
+    } else if (name == "ddim") {
+        name = "ddim_trailing";
+    }
+    return sd_known_name(SD_SAMPLE_METHODS, name, "sampler_name");
+}
+
+static std::string sd_scheduler_name(std::string name) {
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    std::replace(name.begin(), name.end(), ' ', '_');
+    if (name == "normal") {
+        name = "discrete"; // what sd-server's sdapi route maps "normal" to
+    }
+    return sd_known_name(SD_SCHEDULERS, name, "scheduler");
+}
+
 // The sampling fields at the top of an image or video request, as the native JSON of sd-server
 // (the sd_cpp_extra_args / vid_gen body). The fields it takes are removed from `body`.
 // Form fields are strings, so numbers are converted.
@@ -695,10 +755,10 @@ json native_sampling_fields(json & body) {
         sample["guidance"] = guidance;
     }
     if (const json * v = take({"sampler_name", "sample_method", "sampling_method"})) {
-        sample["sample_method"] = field_str(*v, "sampler_name");
+        sample["sample_method"] = sd_sample_method_name(field_str(*v, "sampler_name"));
     }
     if (const json * v = take({"scheduler"})) {
-        sample["scheduler"] = field_str(*v, "scheduler");
+        sample["scheduler"] = sd_scheduler_name(field_str(*v, "scheduler"));
     }
     if (const json * v = take({"negative_prompt"})) {
         native["negative_prompt"] = field_str(*v, "negative_prompt");
