@@ -577,6 +577,7 @@ struct server_models_routes {
  */
 struct server_http_proxy : server_http_res {
     std::unique_ptr<server_models::request_guard> guard;
+    std::function<void()> cleanup = nullptr; // run when the proxy goes away, the sd bridge releases its lease here
     server_http_proxy(const std::string & method,
                       const std::string & scheme,
                       const std::string & host,
@@ -593,6 +594,9 @@ struct server_http_proxy : server_http_res {
     ~server_http_proxy() {
         if (cleanup_pipes) {
             cleanup_pipes();
+        }
+        if (cleanup) {
+            cleanup();
         }
     }
 private:
