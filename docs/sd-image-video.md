@@ -247,6 +247,43 @@ curl -X DELETE http://localhost:8080/v1/videos/<id>
 curl "http://localhost:8080/v1/audio/voices?model=kokoro"
 ```
 
+## Request fields: sampling and native options
+
+`sd-server` itself reads only `prompt`, `n`, `size` and `output_format` from an image request; its other
+options travel in the prompt as `<sd_cpp_extra_args>{json}</sd_cpp_extra_args>`. `llama-server` builds that
+tag for you from the fields below, in JSON bodies and in multipart forms (form values are strings and are
+converted; a wrong type is a 400). They are taken off the body before it is forwarded.
+Anything not in the table goes in `extra_body` (a JSON object, or a JSON string in a form), which is merged
+over these fields (it wins on conflict, `sample_params` and `guidance` are merged key by key).
+
+| Field (aliases) | Images (`/v1/images/generations`, `/edits`) | Videos (`/v1/videos`) | Native key |
+| --- | --- | --- | --- |
+| `steps` (`sample_steps`) | yes | yes | `sample_params.sample_steps` (integer) |
+| `cfg_scale` (`txt_cfg`) | yes | yes | `sample_params.guidance.txt_cfg` |
+| `img_cfg_scale` (`img_cfg`) | yes | yes | `sample_params.guidance.img_cfg` |
+| `guidance` (`distilled_guidance`) | yes | yes | `sample_params.guidance.distilled_guidance` |
+| `sampler_name` (`sample_method`, `sampling_method`) | yes | yes | `sample_params.sample_method` (string, checked by sd-server) |
+| `scheduler` | yes | yes | `sample_params.scheduler` |
+| `sigmas` (`custom_sigmas`) | yes | yes | `sample_params.custom_sigmas` (see below) |
+| `flow_shift`, `eta` | yes | yes | `sample_params.flow_shift`, `sample_params.eta` |
+| `seed` | yes | yes | `seed` (integer) |
+| `negative_prompt` | yes | yes | `negative_prompt` |
+| `clip_skip` | yes | yes | `clip_skip` |
+| `strength` | yes (edits) | no | `strength` |
+| `width` + `height` | only when `size` is absent | yes | `size` |
+
+`sigmas` is an array of numbers (`[1.0, 0.5, 0.0]`), a comma separated string (`"1.0,0.5,0.0"`) or the name of
+one of the presets of `sd-cli --sigmas` (`minimax-h3-image`, `qwen-image-2.1-turbo`, `p-h3-image`,
+`hyperflow-h3-flash-4`, `-6`, `-8`). The native JSON accepts numbers only, so `llama-server` expands the name.
+Defaults for requests that omit a field come from the preset (`.ini`) keys, for example `sigmas = minimax-h3-image`.
+
+```bash
+curl http://localhost:8080/v1/images/generations -H 'Content-Type: application/json' -d '{
+  "model": "minimax-h3", "prompt": "a cat", "size": "1024x1024",
+  "steps": 6, "cfg_scale": 1.0, "sampler_name": "euler", "sigmas": "minimax-h3-image",
+  "response_format": "url", "async": true }'
+```
+
 ## Image links (`response_format: "url"`)
 
 `/v1/images/generations` and `/v1/images/edits` accept `"response_format": "url"` (OpenAI standard) next to the

@@ -602,6 +602,145 @@ double field_num(const json & body, const char * key, double def) {
     throw std::invalid_argument(std::string("'") + key + "' must be a number");
 }
 
+// the sigmas of the CLI presets of sd-cli (--sigmas NAME), which the native JSON has no name for
+const char * sigmas_preset(const std::string & name) {
+    static const std::map<std::string, const char *> presets = {
+        {"qwen-image-2.1-turbo", "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0"},
+        {"p-h3-image",           "1.0,0.984753,0.967905,0.951688,0.925372,0.881923,0.810083,0.528718,0.0"},
+        {"minimax-h3-image",     "1.0,0.9675236940383911,0.8875485062599182,0.75,0.5327739119529724,0.23200887441635132,0.0"},
+        {"hyperflow-h3-flash-4", "1.0,0.962575853,0.755781889,0.312497854,0.0"},
+        {"hyperflow-h3-flash-6", "1.0,0.982655942,0.914642572,0.674755692,0.385223746,0.159055337,0.0"},
+        {"hyperflow-h3-flash-8", "1.0,0.993909776,0.9842875,0.966063678,0.923076928,0.834942341,0.696852028,0.468753338,0.0"},
+    };
+    auto it = presets.find(name);
+    return it == presets.end() ? nullptr : it->second;
+}
+
+// the first of `keys` present in the body, or nullptr
+const json * first_field(const json & body, std::initializer_list<const char *> keys) {
+    for (const char * k : keys) {
+        if (body.contains(k) && !body.at(k).is_null()) {
+            return &body.at(k);
+        }
+    }
+    return nullptr;
+}
+
+std::string field_str(const json & v, const char * key) {
+    if (!v.is_string()) {
+        throw std::invalid_argument(std::string("'") + key + "' must be a string");
+    }
+    return v.get<std::string>();
+}
+
+// object `src` merged into `dst`, the values of `src` win
+void merge_json(json & dst, const json & src) {
+    if (!dst.is_object() || !src.is_object()) {
+        dst = src;
+        return;
+    }
+    for (const auto & [k, v] : src.items()) {
+        if (dst.contains(k) && dst.at(k).is_object() && v.is_object()) {
+            merge_json(dst[k], v);
+        } else {
+            dst[k] = v;
+        }
+    }
+}
+
+// The sampling fields at the top of an image or video request, as the native JSON of sd-server
+// (the sd_cpp_extra_args / vid_gen body). The fields it takes are removed from `body`.
+// Form fields are strings, so numbers are converted.
+json native_sampling_fields(json & body) {
+    json native = json::object();
+    json sample = json::object();
+    std::vector<const char *> used;
+    auto take = [&](std::initializer_list<const char *> keys) -> const json * {
+        for (const char * k : keys) {
+            if (body.contains(k) && !body.at(k).is_null()) {
+                used.push_back(k);
+                return &body.at(k);
+            }
+        }
+        return nullptr;
+    };
+    auto num = [&](std::initializer_list<const char *> keys, const char * native_key, json & dst, bool integer) {
+        for (const char * k : keys) {
+            if (body.contains(k) && !body.at(k).is_null()) {
+                const double v = field_num(body, k, 0);
+                if (integer) {
+                    if (v != std::floor(v)) {
+                        throw std::invalid_argument(std::string("'") + k + "' must be an integer");
+                    }
+                    dst[native_key] = (int64_t) v;
+                } else {
+                    dst[native_key] = v;
+                }
+                used.push_back(k);
+                return;
+            }
+        }
+    };
+    json guidance = json::object();
+    num({"steps", "sample_steps"},                   "sample_steps",       sample,   true);
+    num({"cfg_scale", "txt_cfg"},                    "txt_cfg",            guidance, false);
+    num({"img_cfg_scale", "img_cfg"},                "img_cfg",            guidance, false);
+    num({"guidance", "distilled_guidance"},          "distilled_guidance", guidance, false);
+    num({"flow_shift"},                              "flow_shift",         sample,   false);
+    num({"eta"},                                     "eta",                sample,   false);
+    num({"seed"},                                    "seed",               native,   true);
+    num({"clip_skip"},                               "clip_skip",          native,   true);
+    num({"strength"},                                "strength",           native,   false);
+    if (!guidance.empty()) {
+        sample["guidance"] = guidance;
+    }
+    if (const json * v = take({"sampler_name", "sample_method", "sampling_method"})) {
+        sample["sample_method"] = field_str(*v, "sampler_name");
+    }
+    if (const json * v = take({"scheduler"})) {
+        sample["scheduler"] = field_str(*v, "scheduler");
+    }
+    if (const json * v = take({"negative_prompt"})) {
+        native["negative_prompt"] = field_str(*v, "negative_prompt");
+    }
+    if (const json * v = take({"sigmas", "custom_sigmas"})) {
+        // an array of numbers, a list "1.0,0.5,0.0" or the name of a preset of sd-cli
+        json arr = json::array();
+        json in  = *v;
+        if (in.is_string()) {
+            std::string str = in.get<std::string>();
+            if (const char * preset = sigmas_preset(str)) {
+                str = preset;
+            }
+            const json parsed = json::parse_no_throw(str.empty() || str.front() == '[' ? str : "[" + str + "]");
+            if (parsed.is_discarded()) {
+                throw std::invalid_argument("'sigmas' must be an array of numbers, a comma separated list or a preset name");
+            }
+            in = parsed;
+        }
+        if (!in.is_array()) {
+            throw std::invalid_argument("'sigmas' must be an array of numbers, a comma separated list or a preset name");
+        }
+        for (const auto & x : in) {
+            if (!x.is_number()) {
+                throw std::invalid_argument("'sigmas' must only hold numbers");
+            }
+            arr.push_back(x);
+        }
+        if (arr.size() < 2) {
+            throw std::invalid_argument("'sigmas' needs at least two values");
+        }
+        sample["custom_sigmas"] = arr;
+    }
+    if (!sample.empty()) {
+        native["sample_params"] = sample;
+    }
+    for (const char * k : used) {
+        body.erase(k);
+    }
+    return native;
+}
+
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -1575,6 +1714,14 @@ server_http_res_ptr handle_images(sd_bridge & b, const server_http_req & req, co
     const bool async = field_true(body, "async");
     body.erase("async");
 
+    // steps, cfg_scale, sampler_name... are native options of sd-server, which only reads the prompt and size
+    json native = native_sampling_fields(body);
+    if (!body.contains("size") && body.contains("width") && body.contains("height")) {
+        body["size"] = std::to_string((int) field_num(body, "width", 0)) + "x" + std::to_string((int) field_num(body, "height", 0));
+    }
+    body.erase("width");
+    body.erase("height");
+
     // every uploaded part is forwarded in order (several image[] are several reference images)
     std::vector<std::pair<std::string, uploaded_file>> files = req.files_all;
     if (files.empty() && path == "/v1/images/edits") {
@@ -1632,14 +1779,17 @@ server_http_res_ptr handle_images(sd_bridge & b, const server_http_req & req, co
         }
     }
 
-    // sd-server takes its native options in a tag of the prompt
+    // sd-server takes its native options in a tag of the prompt; extra_body wins over the fields above
     if (body.contains("extra_body")) {
         const json extra = parse_json_field(body.at("extra_body"));
         body.erase("extra_body");
         if (!extra.is_object()) {
             throw std::invalid_argument("'extra_body' must be an object");
         }
-        body["prompt"] = json_value(body, "prompt", std::string()) + "<sd_cpp_extra_args>" + extra.dump() + "</sd_cpp_extra_args>";
+        merge_json(native, extra);
+    }
+    if (!native.empty()) {
+        body["prompt"] = json_value(body, "prompt", std::string()) + "<sd_cpp_extra_args>" + native.dump() + "</sd_cpp_extra_args>";
     }
 
     if (fmt == "b64_json" && !async) {
@@ -1773,24 +1923,11 @@ server_http_res_ptr handle_video_create(sd_bridge & b, const server_http_req & r
         {"video_frames", frames},
         {"fps",          fps},
     };
-    if (body.contains("negative_prompt")) {
-        native["negative_prompt"] = json_value(body, "negative_prompt", std::string());
-    }
-    if (body.contains("seed")) {
-        native["seed"] = (int64_t) field_num(body, "seed", -1);
-    }
-    json sample = json::object();
-    if (body.contains("steps") || body.contains("sample_steps")) {
-        sample["sample_steps"] = (int) field_num(body, body.contains("steps") ? "steps" : "sample_steps", 20);
-    }
-    if (body.contains("cfg_scale")) {
-        sample["guidance"] = {{"txt_cfg", field_num(body, "cfg_scale", 7.0)}};
-    }
-    if (body.contains("flow_shift")) {
-        sample["flow_shift"] = field_num(body, "flow_shift", 0.0);
-    }
-    if (!sample.empty()) {
-        native["sample_params"] = sample;
+    // steps, cfg_scale, sampler_name, scheduler, sigmas, flow_shift, eta, seed, negative_prompt...
+    {
+        json fields = native_sampling_fields(body);
+        fields.erase("strength");
+        merge_json(native, fields);
     }
 
     // the reference image of an image to video request: an uploaded file, a data URL or base64
@@ -1814,9 +1951,7 @@ server_http_res_ptr handle_video_create(sd_bridge & b, const server_http_req & r
         if (!extra.is_object()) {
             throw std::invalid_argument("'extra_body' must be an object");
         }
-        for (const auto & [k, v] : extra.items()) {
-            native[k] = v;
-        }
+        merge_json(native, extra);
     }
 
     lease_guard lease(b); // starts sd-server if it sleeps; capabilities are known from here on
