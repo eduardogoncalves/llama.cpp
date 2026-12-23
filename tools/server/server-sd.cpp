@@ -363,6 +363,20 @@ static std::string media_name_ext(const std::string & name) {
     return "";
 }
 
+// "<32 hex digits>.meta": the record of a stored video next to its file
+static bool media_is_meta(const std::string & name) {
+    if (name.size() != 37 || name.compare(32, 5, ".meta") != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < 32; i++) {
+        const char c = name[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static const char * media_mime(const std::string & ext) {
     if (ext == "png")  return "image/png";
     if (ext == "jpg" || ext == "jpeg") return "image/jpeg";
@@ -390,7 +404,7 @@ static void media_cleanup(const common_params & params) {
     const fs::path dir = server_media_dir(params);
     const auto now = fs::file_time_type::clock::now();
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        if (media_name_ext(it->path().filename().string()).empty()) {
+        if (media_name_ext(it->path().filename().string()).empty() && !media_is_meta(it->path().filename().string())) {
             continue; // not ours
         }
         std::error_code ec2;
@@ -411,6 +425,64 @@ static std::string media_save(const common_params & params, const std::string & 
     const std::string file = std::string(name) + ext;
     fs_write_atomic(fs::path(server_media_dir(params)) / file, data); // creates the folder, writes a temp file and renames it
     return file;
+}
+
+//
+// finished videos are written to the media folder as soon as they are done, so they outlive the sd-server
+// (sleep, eviction, restart). The name is made from the video id: any process finds it again.
+//
+
+// 128 bits as 32 hex digits, from two FNV-1a style hashes of the video id
+static std::string video_stem(const std::string & video_id) {
+    uint64_t h1 = 1469598103934665603ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    for (unsigned char c : video_id) {
+        h1 = (h1 ^ c) * 1099511628211ULL;
+        h2 = (h2 + c + 0x7f4a7c15ULL) * 0x100000001b3ULL;
+        h2 ^= h2 >> 29;
+    }
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%016llx%016llx", (unsigned long long) h1, (unsigned long long) h2);
+    return buf;
+}
+
+static std::string video_ext_from_mime(const std::string & mime) {
+    if (mime.find("webm") != std::string::npos) return "webm";
+    if (mime.find("mp4")  != std::string::npos) return "mp4";
+    if (mime.find("avi")  != std::string::npos) return "avi";
+    return "webm";
+}
+
+// the record of a stored video: its object (as returned by GET /v1/videos/{id}) and the file name
+static bool video_stored_lookup(const common_params & params, const std::string & video_id, json & obj, fs::path & file) {
+    const std::string stem = video_stem(video_id);
+    const fs::path meta = fs::path(server_media_dir(params)) / (stem + ".meta");
+    std::error_code ec;
+    if (!fs::is_regular_file(meta, ec)) {
+        return false;
+    }
+    std::ifstream f(meta, std::ios::binary);
+    const json m = json::parse_no_throw(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
+    if (!m.is_object() || !m.contains("video") || !m.contains("file")) {
+        return false;
+    }
+    const std::string name = m.at("file").get<std::string>();
+    if (media_name_ext(name).empty()) {
+        return false;
+    }
+    file = fs::path(server_media_dir(params)) / name;
+    if (!fs::is_regular_file(file, ec)) {
+        fs::remove(meta, ec); // the file expired or was deleted
+        return false;
+    }
+    obj = m.at("video");
+    return true;
+}
+
+static void video_stored_delete(const common_params & params, const std::string & video_id, const fs::path & file) {
+    std::error_code ec;
+    fs::remove(file, ec);
+    fs::remove(fs::path(server_media_dir(params)) / (video_stem(video_id) + ".meta"), ec);
 }
 
 json server_sd_architecture(const std::string & sd_type) {
@@ -823,6 +895,9 @@ struct video_job {
     std::string error_message;
     std::string mime_type;
     bool        fetched      = false; // the content was downloaded at least once
+    bool        stored       = false; // the file is in the media folder
+    bool        store_failed = false; // saving it failed, not tried again
+    std::string file;                 // its name in the media folder
 
     bool is_running() const { return status == "queued" || status == "in_progress"; }
 };
@@ -1019,6 +1094,15 @@ public:
             {"prompt",       j.prompt},
             {"error",        err},
         };
+    }
+
+    // the video object plus the file of the media folder, once it is stored
+    json video_json_stored(const video_job & j) const {
+        json o = video_json(j);
+        if (!j.file.empty()) {
+            o["file"] = j.file;
+        }
+        return o;
     }
 
     void add_job(video_job && j) {
@@ -1326,7 +1410,7 @@ private:
             if (j.is_running()) {
                 return true;
             }
-            if (j.status == "completed" && !j.fetched && t - j.done_ms < SD_RETAIN_DONE_MS) {
+            if (j.status == "completed" && !j.fetched && !j.stored && t - j.done_ms < SD_RETAIN_DONE_MS) {
                 return true;
             }
         }
@@ -1472,6 +1556,73 @@ private:
         media_cleanup(params);
     }
 
+    // write the videos that are done to the media folder, whether or not a client asks for them
+    void persist_videos() {
+        std::vector<std::string> todo;
+        int p = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (state != state_t::RUNNING) {
+                return;
+            }
+            p = port;
+            for (const auto & [id, j] : jobs) {
+                if (j.status == "completed" && !j.stored && !j.store_failed) {
+                    todo.push_back(id);
+                }
+            }
+        }
+        for (const auto & id : todo) {
+            std::string data, mime;
+            sd_reply m = sd_call(p, "GET", "/sdcpp/v1/jobs/" + id + "/media", "", 600);
+            if (m.status == 200) {
+                data = std::move(m.body);
+                mime = m.content_type;
+            } else {
+                const sd_reply r = sd_call(p, "GET", "/sdcpp/v1/jobs/" + id, "", 600);
+                const json st = r.status == 200 ? json::parse_no_throw(r.body) : json();
+                const json result = st.is_object() ? json_value(st, "result", json::object()) : json::object();
+                const std::string b64 = result.is_object() ? json_value(result, "b64_json", std::string()) : std::string();
+                if (!b64.empty()) {
+                    data = base64::decode(b64);
+                    mime = json_value(result, "mime_type", std::string());
+                }
+            }
+            video_job j;
+            if (!get_job(id, j)) {
+                continue; // deleted meanwhile
+            }
+            bool ok = false;
+            std::string file;
+            if (!data.empty()) {
+                try {
+                    media_cleanup(params);
+                    const std::string vid  = server_sd_make_video_id(alias, id);
+                    const std::string stem = video_stem(vid);
+                    file = stem + "." + video_ext_from_mime(mime.empty() ? j.mime_type : mime);
+                    const fs::path dir = server_media_dir(params);
+                    fs_write_atomic(dir / file, data);
+                    j.file = file;
+                    const json rec = {{"video", video_json_stored(j)}, {"file", file}};
+                    fs_write_atomic(dir / (stem + ".meta"), rec.dump());
+                    ok = true;
+                    SRV_INF("model name=%s: video %s saved to %s\n", alias.c_str(), vid.c_str(), (dir / file).string().c_str());
+                } catch (const std::exception & e) {
+                    SRV_ERR("model name=%s: cannot save the video %s: %s\n", alias.c_str(), id.c_str(), e.what());
+                }
+            } else {
+                SRV_ERR("model name=%s: sd-server returned no data for the video %s\n", alias.c_str(), id.c_str());
+            }
+            std::lock_guard<std::mutex> lk(mtx);
+            auto it = jobs.find(id);
+            if (it != jobs.end()) {
+                it->second.stored       = ok;
+                it->second.store_failed = !ok;
+                it->second.file         = ok ? file : std::string();
+            }
+        }
+    }
+
     void tick() {
         tick_images();
         // the jobs first: what is done is what the idle check looks at
@@ -1487,6 +1638,7 @@ private:
         for (const auto & id : running) {
             refresh_job(id);
         }
+        persist_videos();
         report_busy();
 
         // sd-server died on its own
@@ -2063,6 +2215,9 @@ bool resolve_video(sd_bridge & b, const server_http_req & req, std::string & job
 }
 
 server_http_res_ptr handle_video_get(sd_bridge & b, const server_http_req & req) {
+    if (auto stored = server_sd_stored_video(b.params, req, false, false)) {
+        return stored;
+    }
     std::string job_id;
     server_http_res_ptr err;
     if (!resolve_video(b, req, job_id, err)) {
@@ -2077,12 +2232,27 @@ server_http_res_ptr handle_video_get(sd_bridge & b, const server_http_req & req)
 }
 
 server_http_res_ptr handle_video_list(sd_bridge & b, const server_http_req &) {
-    json data = json::array();
     for (const auto & j : b.list_jobs()) {
         b.refresh_job(j.id);
     }
+    std::set<std::string> seen;
+    std::vector<json> items;
     for (const auto & j : b.list_jobs()) {
-        data.push_back(b.video_json(j));
+        json o = b.video_json_stored(j);
+        seen.insert(o.at("id").get<std::string>());
+        items.push_back(o);
+    }
+    for (const auto & o : server_sd_list_stored(b.params, b.alias)) {
+        if (!seen.count(o.at("id").get<std::string>())) {
+            items.push_back(o);
+        }
+    }
+    std::stable_sort(items.begin(), items.end(), [](const json & x, const json & y) {
+        return json_value(x, "created_at", (int64_t) 0) > json_value(y, "created_at", (int64_t) 0);
+    });
+    json data = json::array();
+    for (const auto & o : items) {
+        data.push_back(o);
     }
     json out = {
         {"object",   "list"},
@@ -2097,6 +2267,9 @@ server_http_res_ptr handle_video_list(sd_bridge & b, const server_http_req &) {
 }
 
 server_http_res_ptr handle_video_content(sd_bridge & b, const server_http_req & req) {
+    if (auto stored = server_sd_stored_video(b.params, req, true, false)) {
+        return stored;
+    }
     std::string job_id;
     server_http_res_ptr err;
     if (!resolve_video(b, req, job_id, err)) {
@@ -2141,6 +2314,15 @@ server_http_res_ptr handle_video_content(sd_bridge & b, const server_http_req & 
 }
 
 server_http_res_ptr handle_video_delete(sd_bridge & b, const server_http_req & req) {
+    {
+        std::string model, jid;
+        if (parse_video_id(req.get_param("id"), model, jid)) {
+            b.erase_job(jid);
+        }
+        if (auto stored = server_sd_stored_video(b.params, req, false, true)) {
+            return stored; // the file of the media folder is gone; the job of sd-server is done and expires by itself
+        }
+    }
     std::string job_id;
     server_http_res_ptr err;
     if (!resolve_video(b, req, job_id, err)) {
@@ -2160,6 +2342,58 @@ server_http_res_ptr handle_video_delete(sd_bridge & b, const server_http_req & r
 }
 
 } // namespace
+
+server_http_res_ptr server_sd_stored_video(const common_params & params, const server_http_req & req, bool content, bool del) {
+    const std::string id = req.get_param("id");
+    if (id.compare(0, 6, "video_") != 0) {
+        return nullptr;
+    }
+    json obj;
+    fs::path file;
+    if (!video_stored_lookup(params, id, obj, file)) {
+        return nullptr;
+    }
+    if (del) {
+        video_stored_delete(params, id, file);
+        return make_res(200, {{"id", id}, {"object", "video.deleted"}, {"deleted", true}});
+    }
+    if (!content) {
+        return make_res(200, obj);
+    }
+    std::ifstream f(file, std::ios::binary);
+    if (!f) {
+        return nullptr;
+    }
+    auto res = std::make_unique<server_http_res>();
+    res->content_type = media_mime(media_name_ext(file.filename().string()));
+    res->data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return res;
+}
+
+std::vector<json> server_sd_list_stored(const common_params & params, const std::string & alias) {
+    std::vector<json> out;
+    std::error_code ec;
+    const fs::path dir = server_media_dir(params);
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!media_is_meta(it->path().filename().string())) {
+            continue;
+        }
+        std::ifstream f(it->path(), std::ios::binary);
+        const json m = json::parse_no_throw(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
+        if (!m.is_object() || !m.contains("video") || !m.at("video").is_object() || !m.contains("file")) {
+            continue;
+        }
+        const json & v = m.at("video");
+        if (json_value(v, "model", std::string()) != alias) {
+            continue;
+        }
+        if (!fs::is_regular_file(dir / m.at("file").get<std::string>(), ec)) {
+            continue;
+        }
+        out.push_back(v);
+    }
+    return out;
+}
 
 server_http_res_ptr server_media_get(const common_params & params, const server_http_req & req) {
     const std::string name = req.get_param("name");

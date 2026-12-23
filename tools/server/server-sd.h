@@ -48,6 +48,12 @@ std::string server_media_dir(const common_params & params);
 // GET /v1/media/{name}: serves a file of the media folder, no model involved (router, instance and sd child)
 server_http_res_ptr server_media_get(const common_params & params, const server_http_req & req);
 
+// a finished video that is stored in the media folder: GET /v1/videos/{id}, its /content, or DELETE (del).
+// Needs no model (router, instance and sd child). Returns null when the video is not stored.
+server_http_res_ptr server_sd_stored_video(const common_params & params, const server_http_req & req, bool content, bool del);
+// the stored videos of one model (its alias), as video objects
+std::vector<json> server_sd_list_stored(const common_params & params, const std::string & alias);
+
 // what /v1/models advertises for --sd-type
 json server_sd_architecture(const std::string & sd_type);
 

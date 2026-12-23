@@ -2667,6 +2667,13 @@ void server_models_routes::init_routes() {
             auto res = std::make_unique<server_http_res>();
             const std::string id   = req.get_param("id");
             const std::string what = id.compare(0, 4, "img_") == 0 ? "image" : "video";
+            if (id.compare(0, 6, "video_") == 0 && (std::string(method) == "GET" || std::string(method) == "DELETE")) {
+                // a finished video is a file of the media folder: no model, loaded or not, is involved
+                const bool content = req.path.size() >= 8 && req.path.compare(req.path.size() - 8, 8, "/content") == 0;
+                if (auto stored = server_sd_stored_video(params, req, content, std::string(method) == "DELETE")) {
+                    return stored;
+                }
+            }
             const std::string name = server_sd_job_id_model(id);
             const auto meta = name.empty() ? std::nullopt : models.get_meta(name);
             if (!meta.has_value() || !meta->is_sd) {

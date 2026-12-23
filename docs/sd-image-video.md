@@ -314,6 +314,13 @@ curl http://localhost:8080/v1/media/3f0c...e1.png -o out.png
   * `--media-ttl SECONDS` / `LLAMA_ARG_MEDIA_TTL`: delete media files older than this (default `0`: keep forever).
     The check runs at most once a minute, when a file is written or requested and while an sd model runs; a file
     past its time is never served.
+* Finished **videos** are written to the same folder as soon as they are done, by the server itself: nobody has to
+  poll or download them. The file is `<32 hex>.<webm|mp4|avi>` next to a `<32 hex>.meta` record (the video object). The
+  name is derived from the video id, so `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content` and
+  `DELETE /v1/videos/{id}` keep working after the model went to sleep, was evicted by `--models-max`, or the server
+  was restarted, as long as the file exists, and they never load the model. `GET /v1/videos?model=...` lists them too.
+  `--media-ttl` applies to them like to images, and `DELETE` removes the file. A video object of a stored video has a
+  `file` field with the name of the file.
 * `response_format: "url"` is not available for `/v1/videos` (it has `/v1/videos/{id}/content`).
 
 ## Async image generation (extension)
